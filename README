@@ -1,0 +1,6 @@
+idf.py set-target esp32s3   # chỉ cần làm 1 lần
+idf.py build
+idf.py flash
+
+source /home/workspace/esp-idf/export.sh
+idf.py build
