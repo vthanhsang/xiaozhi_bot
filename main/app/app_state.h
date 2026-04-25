@@ -21,15 +21,37 @@ typedef struct {
 } AudioChunk;
 
 // ─────────────────────────────────────────────
+//  Display event (WSTask → DisplayTask)
+// ─────────────────────────────────────────────
+#define DISPLAY_TEXT_MAX  128
+
+typedef enum {
+    DISP_EV_STATE_CHANGE = 0,   // state thay đổi → update RoboEyes mood
+    DISP_EV_RESPONSE_TEXT,      // server gửi text → in lên màn hình
+    DISP_EV_WIFI_CHANGE,        // wifi on/off
+} DisplayEventType;
+
+typedef struct {
+    DisplayEventType type;
+    char  text[DISPLAY_TEXT_MAX]; // dùng cho DISP_EV_RESPONSE_TEXT
+    bool  wifiOk;                 // dùng cho DISP_EV_WIFI_CHANGE
+} DisplayEvent;
+
+// ─────────────────────────────────────────────
 //  Global RTOS objects  (định nghĩa trong app_state.cpp)
 // ─────────────────────────────────────────────
 extern EventGroupHandle_t stateEvent;
 extern QueueHandle_t      playQueue;
+extern QueueHandle_t      displayQueue;  // → DisplayTask
 extern volatile bool      wsConnected;
 
-// Helper: chuyển state an toàn (clear tất cả bits cũ, set bit mới)
+// Helper: chuyển state an toàn
 static inline void setState(EventBits_t newBit) {
     xEventGroupClearBits(stateEvent,
         EV_IDLE | EV_LISTENING | EV_WAITING | EV_PLAYING);
     xEventGroupSetBits(stateEvent, newBit);
+    // Thông báo display task cập nhật mood
+    DisplayEvent ev = {};
+    ev.type = DISP_EV_STATE_CHANGE;
+    if (displayQueue) xQueueSend(displayQueue, &ev, 0);
 }
