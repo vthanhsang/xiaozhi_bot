@@ -2,7 +2,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define WS_HOST   "192.168.1.7"
+#define WS_HOST   "192.168.1.16"
 #define WS_PORT   8000
 #define WS_PATH   "/ws/audio"
 

@@ -77,7 +77,34 @@ static void ws_event_handler(void* arg, esp_event_base_t base,
                     }
                 }
             }
+        }else if (d->op_code == 0x01 && d->data_len > 0) {
+            // Text frame = JSON từ server
+            // Format: {"type":"tts_text","data":"Xin chào..."}
+            // Dùng parse thủ công nhẹ, không cần cJSON
+            char tmp[DISPLAY_TEXT_MAX] = {};
+            // Tìm "data":"..."
+            const char* key = "\"data\":\"";
+            const char* p   = (const char*)memmem(d->data_ptr, d->data_len,
+                                                   key, strlen(key));
+            if (p) {
+                p += strlen(key);
+                const char* end = (const char*)memchr(p, '"',
+                    d->data_len - (p - (const char*)d->data_ptr));
+                if (end) {
+                    size_t len = (size_t)(end - p);
+                    if (len >= DISPLAY_TEXT_MAX) len = DISPLAY_TEXT_MAX - 1;
+                    memcpy(tmp, p, len);
+                    tmp[len] = '\0';
+                    ESP_LOGI(TAG, "Response text: %s", tmp);
+ 
+                    DisplayEvent ev = {};
+                    ev.type = DISP_EV_RESPONSE_TEXT;
+                    strncpy(ev.text, tmp, DISPLAY_TEXT_MAX - 1);
+                    if (displayQueue) xQueueSend(displayQueue, &ev, 0);
+                }
+            }
         }
+
         break;
 
     case WEBSOCKET_EVENT_ERROR:
