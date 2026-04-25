@@ -15,3 +15,11 @@ dependencies:
   ## WebSocket client (built-in IDF >= 5.0, nhưng khai báo rõ version)
   espressif/esp_websocket_client:
     version: ">=1.1.0"
+
+    # LVGL v8 (stable, nhiều example nhất)
+  lvgl/lvgl:
+    version: "~8.3.0"
+ 
+  # esp_lcd: ST7789 panel driver (built-in IDF v5.x)
+  espressif/esp_lvgl_port:
+    version: ">=1.4.0"
