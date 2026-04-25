@@ -42,7 +42,7 @@ extern "C" void app_main(void) {
     // ── 4. Tasks ─────────────────────────────────────────────────
     //  MicTask: Core 0, priority 3, stack 8KB
     xTaskCreatePinnedToCore(mic_task,  "MicTask",  8 * 1024,
-                            NULL, 3, NULL, 1);
+                            NULL, 3, NULL, 0);
     //  WSTask:  Core 0, priority 4, stack 8KB
     xTaskCreatePinnedToCore(ws_task,   "WSTask",   8 * 1024,
                             NULL, 4, NULL, 0);

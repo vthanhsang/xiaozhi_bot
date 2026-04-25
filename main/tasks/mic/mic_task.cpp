@@ -73,25 +73,29 @@ void mic_task(void* arg) {
     while (true) {
         EventBits_t bits = xEventGroupGetBits(stateEvent);
 
-        // ── WAITING hoặc PLAYING: dừng hoàn toàn ──────────────
+        // ── WAITING hoặc PLAYING: nhường CPU hoàn toàn ────────
         if (bits & (EV_WAITING | EV_PLAYING)) {
             sendBufPos = 0;
             lastSendMs = 0;
-            vTaskDelay(pdMS_TO_TICKS(50));
+            vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
 
-        // ── Đọc mic ──────────────────────────────────────────
+        // ── Đọc mic ───────────────────────────────────────────
+        // Timeout = 100ms: đủ dài để FreeRTOS scheduler chạy IDLE task
+        // Trong 100ms @ 16kHz: 1600 samples = đủ cho WakeNet feed nhiều lần
         size_t bytesRead = 0;
-        // IDF v5.x: i2s_channel_read(handle, buf, size, &bytesRead, timeout)
-        i2s_channel_read(rx_chan, chunkBuf, sizeof(chunkBuf),
-                         &bytesRead, pdMS_TO_TICKS(5));
-        size_t samplesRead = bytesRead / sizeof(int16_t);
+        esp_err_t err = i2s_channel_read(rx_chan, chunkBuf, sizeof(chunkBuf),
+                                         &bytesRead, pdMS_TO_TICKS(100));
 
-        if (bytesRead == 0) {
-            vTaskDelay(pdMS_TO_TICKS(1));
+        // i2s_channel_read với timeout dài sẽ tự yield — không cần delay thêm
+        // nhưng nếu read lỗi hoặc 0 bytes thì yield ngắn để tránh busy loop
+        if (err != ESP_OK || bytesRead == 0) {
+            vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
+
+        size_t samplesRead = bytesRead / sizeof(int16_t);
 
         // ── IDLE: chạy WakeNet ────────────────────────────────
         if (bits & EV_IDLE) {
@@ -101,7 +105,7 @@ void mic_task(void* arg) {
                 lastSendMs = xTaskGetTickCount() * portTICK_PERIOD_MS;
                 setState(EV_LISTENING);
             }
-            vTaskDelay(pdMS_TO_TICKS(1));
+            // KHÔNG delay thêm — i2s_channel_read đã yield đủ
             continue;
         }
 
@@ -116,9 +120,9 @@ void mic_task(void* arg) {
             memcpy(sendBuf + sendBufPos, chunkBuf, toCopy);
             sendBufPos += toCopy;
 
-            uint32_t now   = xTaskGetTickCount() * portTICK_PERIOD_MS;
-            bool timeUp    = (now - lastSendMs) >= (RECORD_SECONDS * 1000UL);
-            bool bufFull   = (sendBufPos >= SEND_BUF_SIZE);
+            uint32_t now  = xTaskGetTickCount() * portTICK_PERIOD_MS;
+            bool timeUp   = (now - lastSendMs) >= (RECORD_SECONDS * 1000UL);
+            bool bufFull  = (sendBufPos >= SEND_BUF_SIZE);
 
             if (wsConnected && (timeUp || bufFull)) {
                 if (has_voice((int16_t*)sendBuf,
@@ -135,8 +139,7 @@ void mic_task(void* arg) {
                 lastSendMs = 0;
             }
         }
-
-        vTaskDelay(pdMS_TO_TICKS(1));
+        // KHÔNG có vTaskDelay ở cuối — i2s_channel_read đã block đủ
     }
 
     // Không bao giờ đến đây nhưng để compiler vui
