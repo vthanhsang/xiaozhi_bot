@@ -1,10 +1,9 @@
 from fastapi import APIRouter, WebSocket
-import os
+import numpy as np
 import asyncio
-
 from app.services.whisper_service import transcribe
 from app.services.ollama_service import ask_llm
-from app.services.tts_service import text_to_speech
+from app.services.tts_service import text_to_speech_pcm
 
 router = APIRouter()
 
@@ -12,36 +11,51 @@ router = APIRouter()
 async def websocket_endpoint(ws: WebSocket):
     await ws.accept()
     print("Client connected")
-
-    audio_path = "audio/input.wav"
-
-    while True:
-        try:
-            # 📥 nhận audio từ ESP32
+    try:
+        while True:
             data = await ws.receive_bytes()
+            print(f"Received audio: {len(data)} bytes")
 
-            # lưu file
-            with open(audio_path, "wb") as f:
-                f.write(data)
+            if len(data) < 16000:  # bỏ qua nếu quá ngắn (<0.1s)
+                print("Too short, skipping")
+                await ws.send_bytes(b'')  # báo ESP32 về LISTENING
+                continue
 
-            print("Audio received")
+            # PCM int16 → float32 numpy
+            audio_np = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
 
-            # 🧠 Whisper
-            text = transcribe(audio_path)
+            # Kiểm tra có tiếng không (tránh gọi Whisper khi im lặng)
+            if np.max(np.abs(audio_np)) < 0.01:
+                print("Silence, skipping")
+                continue
+
+            # STT
+            text = await asyncio.to_thread(transcribe, audio_np)
             print("TEXT:", text)
+            if not text:
+                continue
 
-            # 🤖 Ollama
-            reply = ask_llm(text)
-            print("AI:", reply)
+            # LLM
+            reply = await asyncio.to_thread(ask_llm, text)
+            print("REPLY:", reply)
 
-            # 🔊 TTS
-            output_path = "audio/output.mp3"
-            await text_to_speech(reply, output_path)
 
-            # 📤 gửi lại audio
-            with open(output_path, "rb") as f:
-                await ws.send_bytes(f.read())
+            # TTS → PCM bytes 
+            print("→ TTS converting...")
+            pcm_bytes = await text_to_speech_pcm(reply)
+            print(f"→ Sending {len(pcm_bytes)} bytes to ESP32...")
 
-        except Exception as e:
-            print("Error:", e)
-            break
+            CHUNK = 512 
+
+            for i in range(0, len(pcm_bytes), CHUNK):
+                await ws.send_bytes(pcm_bytes[i:i+CHUNK])
+                await asyncio.sleep(0.001)  
+
+
+            await ws.send_bytes(b"")
+            print("→ Sent OK")
+
+    except Exception as e:
+        print("Error:", e)
+    finally:
+        print("Client disconnected")
