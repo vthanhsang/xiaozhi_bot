@@ -6,6 +6,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
 #include <string.h>
+#include <esp_sntp.h>
 
 static const char* TAG = "WiFi";
 static EventGroupHandle_t s_wifi_event_group;
@@ -63,4 +64,32 @@ void wifi_init_sta(void) {
     xEventGroupWaitBits(s_wifi_event_group, WIFI_CONNECTED_BIT,
                         pdFALSE, pdTRUE, portMAX_DELAY);
     ESP_LOGI(TAG, "Connected!");
+
+    // ── NTP sync (đồng hồ cho header display) ───────────────────
+    esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
+    esp_sntp_setservername(0, "pool.ntp.org");
+    esp_sntp_setservername(1, "time.cloudflare.com");  // backup
+    esp_sntp_init();
+ 
+    // Timezone Việt Nam UTC+7
+    setenv("TZ", "ICT-7", 1);
+    tzset();
+ 
+    // Chờ sync tối đa 5 giây (không block lâu nếu NTP chậm)
+    int retry = 0;
+    while (sntp_get_sync_status() == SNTP_SYNC_STATUS_RESET && retry++ < 10) {
+        ESP_LOGI(TAG, "Waiting NTP sync... (%d/10)", retry);
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+    if (sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED) {
+        time_t now;
+        struct tm ti;
+        time(&now);
+        localtime_r(&now, &ti);
+        ESP_LOGI(TAG, "NTP synced: %02d:%02d:%02d",
+                 ti.tm_hour, ti.tm_min, ti.tm_sec);
+    } else {
+        ESP_LOGW(TAG, "NTP sync timeout — clock will show --:--");
+    }
+
 }
