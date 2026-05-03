@@ -20,7 +20,7 @@ from app.services.tts_service import text_to_speech_pcm
 router = APIRouter()
 
 # Kích thước chunk gửi audio xuống ESP32 (bytes)
-AUDIO_CHUNK_SIZE = 512
+AUDIO_CHUNK_SIZE = 4096
 
 
 def _send_json(data: dict) -> str:
