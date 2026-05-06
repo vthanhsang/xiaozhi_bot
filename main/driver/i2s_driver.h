@@ -17,11 +17,22 @@
 #define PIN_SPK_DOUT     7
 #define PIN_SPK_SD_EN   46   // amp enable (HIGH=on, LOW=mute)
 
-// ─── Audio params ───────────────────────────
-#define SAMPLE_RATE      16000
-#define MIC_CHUNK        512    // frames per i2s_channel_read call
+// ─── Hardware audio params ──────────────────────────────────────
+// INMP441 native: 48kHz 32-bit (data 24-bit MSB-aligned)
+#define HW_SAMPLE_RATE   48000
+#define HW_BIT_WIDTH     I2S_DATA_BIT_WIDTH_32BIT
+
+// Speaker giữ 16kHz 16-bit (server trả về 16kHz)
+#define SPK_SAMPLE_RATE  16000
+#define SPK_BIT_WIDTH    I2S_DATA_BIT_WIDTH_16BIT
+
+// DMA
+// HW_CHUNK: 960 samples × 32-bit = đủ 1 Opus frame sau downsample 3×
+// (320 samples @ 16kHz × 3 = 960 samples @ 48kHz)
+#define HW_CHUNK         960
 #define PLAY_DMA_LEN     512
 
+#define MIC_GAIN         4   // software gain sau downsample
 // ─── Channel handles (dùng trong mic_task / play_task) ──────────
 // Khai báo extern — định nghĩa trong i2s_driver.cpp
 extern i2s_chan_handle_t rx_chan;   // mic channel
