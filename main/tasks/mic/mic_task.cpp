@@ -72,15 +72,18 @@ static float ns_smooth = 0.02f;
 
 static void ns_process(int16_t* buf, size_t n) {
     float rms = calc_rms(buf, n);
-    if (rms < ns_smooth * 1.5f)
-        ns_floor = 0.95f * ns_floor + 0.05f * rms;
+
+    if (rms < VAD_RMS_THRESHOLD * 0.8f)   // ← thay vì ns_smooth * 1.5f
+        ns_floor = 0.98f * ns_floor + 0.02f * rms;  // slower adapt
+    
     ns_smooth = 0.9f * ns_smooth + 0.1f * rms;
 
-    float signal = rms - 1.5f * ns_floor;
-    if (signal < 0.05f * rms) signal = 0.05f * rms;
+    float signal = rms - 1.2f * ns_floor;  // ← giảm từ 1.5 xuống 1.2
+    if (signal < 0.1f * rms) signal = 0.1f * rms;  // ← floor gain cao hơn (0.05→0.1)
+
     float gain = (rms > 1e-6f) ? (signal / rms) : 1.f;
     if (gain > 1.f) gain = 1.f;
-
+    
     for (size_t i = 0; i < n; i++) {
         int32_t v = (int32_t)((float)buf[i] * gain);
         buf[i] = (int16_t)((v > 32767) ? 32767 : (v < -32768) ? -32768 : v);
@@ -140,6 +143,8 @@ void mic_task(void* arg) {
                 listenStart = now_ms();
                 preRollEnd  = now_ms() + PRE_ROLL_MS;
                 trailStart  = 0;
+                ns_floor  = 0.005f;  // ← thấp hơn, không aggressive
+                ns_smooth = 0.02f;
                 setState(EV_LISTENING);
             }
             continue;
