@@ -19,7 +19,7 @@
 
 // ─── Hardware audio params ──────────────────────────────────────
 // INMP441 native: 48kHz 32-bit (data 24-bit MSB-aligned)
-#define HW_SAMPLE_RATE   48000
+#define HW_SAMPLE_RATE   44100
 #define HW_BIT_WIDTH     I2S_DATA_BIT_WIDTH_32BIT
 
 // Speaker giữ 16kHz 16-bit (server trả về 16kHz)
@@ -30,7 +30,7 @@
 // HW_CHUNK: 960 samples × 32-bit = đủ 1 Opus frame sau downsample 3×
 // (320 samples @ 16kHz × 3 = 960 samples @ 48kHz)
 #define HW_CHUNK         960
-#define PLAY_DMA_LEN     512
+#define PLAY_DMA_LEN     4096
 
 #define MIC_GAIN         4   // software gain sau downsample
 // ─── Channel handles (dùng trong mic_task / play_task) ──────────

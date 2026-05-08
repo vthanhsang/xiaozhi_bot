@@ -54,7 +54,7 @@ void i2s_setup_tx(void) {
 
     i2s_std_config_t std_cfg = {
         .clk_cfg  = I2S_STD_CLK_DEFAULT_CONFIG(SPK_SAMPLE_RATE),  // 16000
-        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(
+        .slot_cfg = I2S_STD_MSB_SLOT_DEFAULT_CONFIG(
                         SPK_BIT_WIDTH, I2S_SLOT_MODE_MONO),        // 16-bit
         .gpio_cfg = {
             .mclk = I2S_GPIO_UNUSED,
@@ -62,7 +62,9 @@ void i2s_setup_tx(void) {
             .ws   = (gpio_num_t)PIN_SPK_LRC,
             .dout = (gpio_num_t)PIN_SPK_DOUT,
             .din  = I2S_GPIO_UNUSED,
-            .invert_flags = { false, false, false },
+            .invert_flags = { .mclk_inv = false,
+                            .bclk_inv = false,
+                            .ws_inv   = false,},
         },
     };
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(tx_chan, &std_cfg));

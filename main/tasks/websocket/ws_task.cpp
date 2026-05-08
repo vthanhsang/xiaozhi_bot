@@ -36,6 +36,10 @@ static uint32_t s_last_disconnect_ms = 0;
 static bool     s_reconnecting       = false;
 static char     s_uri[64]            = {};
 
+static uint8_t* s_frag_buf    = nullptr;
+static size_t   s_frag_total  = 0;
+static size_t   s_frag_filled = 0;
+
 // ─── Forward declare ─────────────────────────────────────────────
 static void do_connect(void);
 
@@ -66,29 +70,67 @@ static void ws_event_handler(void* arg, esp_event_base_t base,
 
     case WEBSOCKET_EVENT_DATA:
         if (d->op_code == 0x02) {
-            if (d->data_len == 0) {
-                AudioChunk end = { nullptr, 0, true };
-                xQueueSend(playQueue, &end, portMAX_DELAY);
-                ESP_LOGI(TAG, "Audio END signal");
-            } else {
-                uint8_t* buf = (uint8_t*)malloc(d->data_len);
-                if (!buf) {
-                    ESP_LOGE(TAG, "malloc fail for chunk!");
-                    break;
-                }
-                memcpy(buf, d->data_ptr, d->data_len);
-                AudioChunk chunk = { buf, (size_t)d->data_len, false };
-                if (xQueueSend(playQueue, &chunk, pdMS_TO_TICKS(500)) != pdTRUE) {
-                    ESP_LOGW(TAG, "Queue full, drop chunk");
-                    free(buf);
-                } else {
-                    EventBits_t bits = xEventGroupGetBits(stateEvent);
-                    if (!(bits & EV_PLAYING)) {
-                        setState(EV_PLAYING);
-                        ESP_LOGI(TAG, "→ PLAYING");
-                    }
-                }
+            ESP_LOGI(TAG, "data_len=%d payload_len=%d payload_offset=%d",
+                 d->data_len, d->payload_len, d->payload_offset);
+
+        // ── END signal ────────────────────────────────────────────
+        if (d->payload_len == 0) {
+            AudioChunk end = { nullptr, 0, true };
+            xQueueSend(playQueue, &end, portMAX_DELAY);
+            ESP_LOGI(TAG, "Audio END signal");
+            break;
+        }
+
+        // ── Fragment đầu: alloc buffer tổng ──────────────────────
+        if (d->payload_offset == 0) {
+            if (s_frag_buf) {
+                ESP_LOGW(TAG, "Discard incomplete fragment %d/%d",
+                        s_frag_filled, s_frag_total);
+                free(s_frag_buf);
             }
+            s_frag_buf    = (uint8_t*)malloc(d->payload_len);
+            s_frag_total  = d->payload_len;
+            s_frag_filled = 0;
+            if (!s_frag_buf) {
+                ESP_LOGE(TAG, "malloc fail %d bytes", d->payload_len);
+                s_frag_total = 0;
+                break;
+            }
+        }
+
+        // ── Copy fragment vào buffer ──────────────────────────────
+        if (!s_frag_buf) break;  // alloc đã fail trước đó
+
+        if (s_frag_filled + d->data_len > s_frag_total) {
+            ESP_LOGE(TAG, "Fragment overflow! filled=%d+%d > total=%d",
+                    s_frag_filled, d->data_len, s_frag_total);
+            free(s_frag_buf);
+            s_frag_buf = nullptr;
+            s_frag_total = s_frag_filled = 0;
+            break;
+        }
+        memcpy(s_frag_buf + s_frag_filled, d->data_ptr, d->data_len);
+        s_frag_filled += d->data_len;
+
+        // ── Chưa đủ → chờ tiếp ───────────────────────────────────
+        if (s_frag_filled < s_frag_total) break;
+
+        // ── Đủ rồi → push 1 chunk hoàn chỉnh ────────────────────
+        AudioChunk chunk = { s_frag_buf, s_frag_total, false };
+        if (xQueueSend(playQueue, &chunk, pdMS_TO_TICKS(500)) != pdTRUE) {
+            ESP_LOGW(TAG, "Queue full, drop chunk %d bytes", s_frag_total);
+            free(s_frag_buf);
+        } else {
+            EventBits_t evbits = xEventGroupGetBits(stateEvent);
+            if (!(evbits & EV_PLAYING)) {
+                setState(EV_PLAYING);
+                ESP_LOGI(TAG, "→ PLAYING");
+            }
+        }
+        // KHÔNG free s_frag_buf — play_task sẽ free
+        s_frag_buf    = nullptr;
+        s_frag_total  = 0;
+        s_frag_filled = 0;
         } else if (d->op_code == 0x01 && d->data_len > 0) {
             char tmp[DISPLAY_TEXT_MAX] = {};
             const char* key = "\"data\":\"";
