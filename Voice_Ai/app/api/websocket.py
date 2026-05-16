@@ -17,8 +17,10 @@ import json
 import numpy as np
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from app.services.whisper_service import transcribe
-from app.services.ollama_service import ask_llm
+# from app.services.ollama_service import ask_llm
+from app.services.llm_service import ask_llm
 from app.services.tts_service import text_to_speech_pcm
+# from app.services.tts_service import save_wav
 
 router = APIRouter()
 
@@ -26,6 +28,9 @@ router = APIRouter()
 SAMPLE_RATE       = 16000
 FRAME_SAMPLES     = 320          # 640 bytes / 2
 FRAME_DURATION_S  = FRAME_SAMPLES / SAMPLE_RATE   # 0.02s
+BYTES_PER_SAMPLE  = 2      # 16-bit
+
+# = 4096 / 2 / 16000 * 1000 = 128ms
 
 # EOS: nếu không nhận frame nào trong thời gian này → kết thúc utterance
 SILENCE_TIMEOUT_S = 0.8          # 800ms, khớp TRAILING_SILENCE_MS trên ESP32
@@ -33,7 +38,8 @@ SILENCE_TIMEOUT_S = 0.8          # 800ms, khớp TRAILING_SILENCE_MS trên ESP32
 MIN_AUDIO_S       = 0.3          # bỏ qua nếu audio < 300ms
 VAD_RMS_THRESHOLD = 0.005        # bỏ qua nếu toàn silence
 AUDIO_CHUNK_SIZE  = 4096         # bytes mỗi chunk TTS gửi về
-
+# Thời gian thực của 1 chunk (ms)
+CHUNK_DURATION_MS = (AUDIO_CHUNK_SIZE / BYTES_PER_SAMPLE / SAMPLE_RATE) * 1000
 
 # ── Helpers ───────────────────────────────────────────────────────
 def _rms(audio_np: np.ndarray) -> float:
@@ -92,6 +98,8 @@ async def _process_utterance(
     print("[WS] LLM start...")
     reply = await asyncio.to_thread(ask_llm, text)
     print(f"[WS] LLM: '{reply}'")
+    
+
 
     if not reply:
         await _send_end(ws, lock)
@@ -108,15 +116,18 @@ async def _process_utterance(
     pcm_bytes = await text_to_speech_pcm(reply)
     print(f"[WS] TTS done: {len(pcm_bytes)} bytes")
 
+    # save_wav(pcm_bytes, "tts_debug.wav")
+    # print("[WS] Saved tts_debug.wav")
+
     chunks_sent = 0
     for i in range(0, len(pcm_bytes), AUDIO_CHUNK_SIZE):
         chunk = pcm_bytes[i : i + AUDIO_CHUNK_SIZE]
         async with lock:
             await ws.send_bytes(chunk)
         chunks_sent += 1
-        # Nhường event loop mỗi 10 chunk để không block
-        if chunks_sent % 10 == 0:
-            await asyncio.sleep(0)
+
+        # Delay 80% duration → ESP32 luôn có buffer nhưng không bị flood
+        await asyncio.sleep(CHUNK_DURATION_MS * 0.8 / 1000)
 
     # 6. END signal
     await _send_end(ws, lock)
