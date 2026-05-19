@@ -2,7 +2,7 @@
 from faster_whisper import WhisperModel
 import re
 
-model = WhisperModel("small", device="cpu", compute_type="int8")
+model = WhisperModel("medium", device="cpu", compute_type="int8")
 
 # Các pattern Whisper hay hallucinate khi gặp noise
 _NOISE_PATTERNS = [
@@ -25,7 +25,7 @@ def transcribe(audio_np) -> str:
 
     segments, info = model.transcribe(
         audio_np,
-        language="vi",
+        language=None,
         beam_size=5,              # tăng từ 3 → 5, chính xác hơn
         no_speech_threshold=0.5,  # chặt hơn một chút
         condition_on_previous_text=False,
@@ -36,6 +36,9 @@ def transcribe(audio_np) -> str:
         ),
         temperature=0.0,          # deterministic, ít hallucinate hơn
     )
+    detected_lang = info.language          # "vi", "en", ...
+    lang_prob     = info.language_probability
+    print(f"  Whisper detected: '{detected_lang}' (prob={lang_prob:.2f})")
 
     text = " ".join(s.text for s in segments).strip()
     print(f"  Whisper raw: '{text}'")
@@ -43,5 +46,11 @@ def transcribe(audio_np) -> str:
     if _is_hallucination(text):
         print(f"  Whisper filtered (hallucination)")
         return ""
+    
+        # Chỉ chấp nhận vi và en, còn lại bỏ qua
+    if detected_lang not in ("vi", "en"):
+        print(f"  Whisper filtered (unsupported lang: {detected_lang})")
+        return "", "vi"
 
-    return text
+
+    return text,detected_lang

@@ -1,43 +1,42 @@
+# tts_service.py
 import asyncio
 import edge_tts
 import io
 import re
 
-VOICE = "vi-VN-HoaiMyNeural"  
-VOICE_EN = "en-US-JennyNeural" 
+# ── Giọng theo ngôn ngữ ───────────────────────────────────────────
+VOICE_VI = "vi-VN-HoaiMyNeural"     # Tiếng Việt
+VOICE_EN = "en-US-JennyNeural"      # Tiếng Anh
 
 def _get_voice(lang: str) -> str:
     return VOICE_EN if lang == "en" else VOICE_VI
 
 
+# ── Clean text ────────────────────────────────────────────────────
 def clean_for_tts(text: str) -> str:
     text = text.strip()
-    
-    # Xóa/thay thế ký tự gây lỗi Edge TTS
-    text = text.replace('"', '')      # bỏ dấu ngoặc kép
-    text = text.replace('"', '')      # unicode left quote
-    text = text.replace('"', '')      # unicode right quote  
-    text = text.replace("'", '')      # single quote
-    text = text.replace('*', '')      # markdown bold
-    text = text.replace('#', '')      # markdown header
-    text = text.replace('`', '')      # backtick
-    
-    # Cắt tại dấu câu cuối nếu bị truncate
+    text = text.replace('"', '').replace('"', '').replace('"', '')
+    text = text.replace("'", '').replace('*', '')
+    text = text.replace('#', '').replace('`', '')
     if text and text[-1] not in '.!?':
         last_punct = max(text.rfind('.'), text.rfind('!'), text.rfind('?'))
         if last_punct > len(text) // 2:
             text = text[:last_punct + 1]
-    
     return text.strip()
 
-async def text_to_speech_pcm(text: str) -> bytes:
-    text = clean_for_tts(text)  
-    # text = text.strip()
-    print(f"[TTS] Converting: '{text}'")
+
+# ── TTS chính ─────────────────────────────────────────────────────
+async def text_to_speech_pcm(text: str, lang: str = "vi") -> bytes:
+    """
+    lang: "vi" hoặc "en" — chọn đúng giọng theo ngôn ngữ
+    """
+    text  = clean_for_tts(text)
+    voice = _get_voice(lang)
+    print(f"[TTS] lang={lang} voice={voice} text='{text}'")
 
     async def _stream_edge():
-        communicate = edge_tts.Communicate(text, VOICE)
-        mp3_buf = io.BytesIO()
+        communicate = edge_tts.Communicate(text, voice)
+        mp3_buf     = io.BytesIO()
         chunk_count = 0
         async for chunk in communicate.stream():
             if chunk["type"] == "audio":
@@ -54,9 +53,9 @@ async def text_to_speech_pcm(text: str) -> bytes:
         print(f"[TTS] Edge TTS error: {e}")
         raise
 
-
     if not mp3_bytes:
         raise RuntimeError("Edge TTS returned 0 bytes")
+
     print(f"[TTS] Edge raw: {len(mp3_bytes)} bytes")
 
     ffmpeg_proc = await asyncio.create_subprocess_exec(
@@ -71,12 +70,3 @@ async def text_to_speech_pcm(text: str) -> bytes:
     pcm, _ = await ffmpeg_proc.communicate(input=mp3_bytes)
     print(f"[TTS] PCM output: {len(pcm)} bytes")
     return pcm
-
-# import wave
-
-# def save_wav(pcm_data: bytes, filename="tts_output.wav", sr=16000):
-#     with wave.open(filename, "wb") as wf:
-#         wf.setnchannels(1)      # mono
-#         wf.setsampwidth(2)      # int16 = 2 bytes
-#         wf.setframerate(sr)
-#         wf.writeframes(pcm_data)

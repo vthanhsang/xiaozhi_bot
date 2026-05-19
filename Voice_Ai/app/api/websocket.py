@@ -57,10 +57,6 @@ async def _send_end(ws: WebSocket, lock: asyncio.Lock) -> None:
         except Exception:
             pass
 
-# import soundfile as sf
-
-# def save_audio(audio_np, filename="debug.wav", sample_rate=16000):
-#     sf.write(filename, audio_np, sample_rate)
 
 # ── Xử lý 1 utterance (chạy sau khi có đủ audio) ─────────────────
 async def _process_utterance(
@@ -81,23 +77,21 @@ async def _process_utterance(
         await _send_end(ws, lock)
         return
 
-    # save_audio(_to_float(pcm_int16), "debug3.wav")
-
     # 2. Whisper STT
     audio_float = _to_float(pcm_int16)
     print("[WS] STT start...")
-    text = await asyncio.to_thread(transcribe, audio_float)
-    print(f"[WS] STT: '{text}'")
+    text, lang = await asyncio.to_thread(transcribe, audio_float)
+    print(f"[WS] STT: '{text}' | lang={lang}")
 
     if not text or not text.strip():
         print("[WS] Empty STT → END")
         await _send_end(ws, lock)
         return
-
     # 3. Ollama LLM
     print("[WS] LLM start...")
-    reply = await asyncio.to_thread(ask_llm, text)
+    reply = await asyncio.to_thread(ask_llm, text, lang)           # ← thêm lang
     print(f"[WS] LLM: '{reply}'")
+
     
 
 
@@ -113,11 +107,9 @@ async def _process_utterance(
 
     # 5. TTS → PCM → stream
     print("[WS] TTS start...")
-    pcm_bytes = await text_to_speech_pcm(reply)
+    pcm_bytes = await text_to_speech_pcm(reply, lang=lang)
     print(f"[WS] TTS done: {len(pcm_bytes)} bytes")
 
-    # save_wav(pcm_bytes, "tts_debug.wav")
-    # print("[WS] Saved tts_debug.wav")
 
     chunks_sent = 0
     for i in range(0, len(pcm_bytes), AUDIO_CHUNK_SIZE):
