@@ -4,10 +4,9 @@ import re
 
 model = WhisperModel("medium", device="cpu", compute_type="int8")
 
-# Các pattern Whisper hay hallucinate khi gặp noise
 _NOISE_PATTERNS = [
-    r"^[.,!?\s]+$",           # chỉ punctuation
-    r"^(ừ+|ờ+|à+|uh+|hm+)$", # filler sounds
+    r"^[.,!?\s]+$",
+    r"^(ừ+|ờ+|à+|uh+|hm+)$",
 ]
 
 def _is_hallucination(text: str) -> bool:
@@ -19,24 +18,36 @@ def _is_hallucination(text: str) -> bool:
             return True
     return False
 
-def transcribe(audio_np) -> str:
-    if len(audio_np) < 16000:  # < 1s
-        return ""
+def _detect_lang_from_text(text: str) -> str:
+    """Detect lang từ ký tự — fallback khi Whisper nhầm."""
+    vietnamese_chars = set("àáâãèéêìíòóôõùúýăđơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ")
+    vi_count = sum(1 for c in text.lower() if c in vietnamese_chars)
+    return "vi" if vi_count > 0 else "en"
+
+def transcribe(audio_np, force_accept_lang: bool = False) -> tuple[str, str]:
+    """
+    Args:
+        force_accept_lang: True khi đang conversation_en
+                           → không filter lang, cứ lấy text
+    """
+    if len(audio_np) < 16000:
+        return "", "vi"
 
     segments, info = model.transcribe(
         audio_np,
         language=None,
-        beam_size=5,              # tăng từ 3 → 5, chính xác hơn
-        no_speech_threshold=0.5,  # chặt hơn một chút
+        beam_size=5,
+        no_speech_threshold=0.5,
         condition_on_previous_text=False,
-        vad_filter=True,          # BẬT VAD của Whisper — lọc noise trước khi decode
+        vad_filter=True,
         vad_parameters=dict(
             min_silence_duration_ms=300,
             speech_pad_ms=100,
         ),
-        temperature=0.0,          # deterministic, ít hallucinate hơn
+        temperature=0.0,
     )
-    detected_lang = info.language          # "vi", "en", ...
+
+    detected_lang = info.language
     lang_prob     = info.language_probability
     print(f"  Whisper detected: '{detected_lang}' (prob={lang_prob:.2f})")
 
@@ -44,13 +55,23 @@ def transcribe(audio_np) -> str:
     print(f"  Whisper raw: '{text}'")
 
     if _is_hallucination(text):
-        print(f"  Whisper filtered (hallucination)")
-        return ""
-    
-        # Chỉ chấp nhận vi và en, còn lại bỏ qua
+        print("  Whisper filtered (hallucination)")
+        return "", "vi"
+
+    # Conversation EN mode → không filter, detect lang từ text
+    if force_accept_lang:
+        lang = _detect_lang_from_text(text)
+        print(f"  Whisper forced accept → lang={lang}")
+        return text, lang
+
+    # Normal mode → chỉ chấp nhận vi/en
     if detected_lang not in ("vi", "en"):
+        # Prob thấp → uncertain, thử detect từ text
+        if lang_prob < 0.6:
+            lang = _detect_lang_from_text(text)
+            print(f"  Whisper uncertain ({detected_lang} {lang_prob:.2f}) → fallback lang={lang}")
+            return text, lang
         print(f"  Whisper filtered (unsupported lang: {detected_lang})")
         return "", "vi"
 
-
-    return text,detected_lang
+    return text, detected_lang

@@ -1,145 +1,240 @@
 """
-WebSocket endpoint — nhận PCM stream từ ESP32, xử lý STT→LLM→TTS, trả về PCM.
+WebSocket endpoint — Conversation mode với intent detection.
 
-Protocol ESP32 → Server:
-  - Nhiều binary frame, mỗi frame 640 bytes (320 samples × int16, 16kHz)
-  - Im lặng kéo dài > SILENCE_TIMEOUT_S → coi là EOS
-  - Disconnect → flush buffer và xử lý nếu đủ dữ liệu
+Modes:
+  normal            — trả lời bình thường (tiếng Việt mặc định)
+  conversation_en   — trò chuyện tiếng Anh có topic, giữ history
+  pronunciation     — (sau này)
 
-Protocol Server → ESP32:
-  - text frame : {"type":"tts_text","data":"..."}
-  - binary frame: PCM int16 16kHz, chunk 2048 bytes
-  - binary frame: b""  ← END signal
+Intent triggers:
+  "nói chuyện tiếng anh [về X]" → conversation_en
+  "stop / thôi / tạm biệt"      → về normal
 """
 
 import asyncio
 import json
+import re
 import numpy as np
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from app.services.whisper_service import transcribe
-# from app.services.ollama_service import ask_llm
 from app.services.llm_service import ask_llm
 from app.services.tts_service import text_to_speech_pcm
-# from app.services.tts_service import save_wav
 
 router = APIRouter()
 
-# ── Params ────────────────────────────────────────────────────────
 SAMPLE_RATE       = 16000
-FRAME_SAMPLES     = 320          # 640 bytes / 2
-FRAME_DURATION_S  = FRAME_SAMPLES / SAMPLE_RATE   # 0.02s
-BYTES_PER_SAMPLE  = 2      # 16-bit
-
-# = 4096 / 2 / 16000 * 1000 = 128ms
-
-# EOS: nếu không nhận frame nào trong thời gian này → kết thúc utterance
-SILENCE_TIMEOUT_S = 0.8          # 800ms, khớp TRAILING_SILENCE_MS trên ESP32
-
-MIN_AUDIO_S       = 0.3          # bỏ qua nếu audio < 300ms
-VAD_RMS_THRESHOLD = 0.005        # bỏ qua nếu toàn silence
-AUDIO_CHUNK_SIZE  = 4096         # bytes mỗi chunk TTS gửi về
-# Thời gian thực của 1 chunk (ms)
+FRAME_SAMPLES     = 320
+BYTES_PER_SAMPLE  = 2
+SILENCE_TIMEOUT_S = 0.8
+MIN_AUDIO_S       = 0.3
+VAD_RMS_THRESHOLD = 0.005
+AUDIO_CHUNK_SIZE  = 4096
 CHUNK_DURATION_MS = (AUDIO_CHUNK_SIZE / BYTES_PER_SAMPLE / SAMPLE_RATE) * 1000
 
+# ── Intent detection ──────────────────────────────────────────────
+EN_CONV_TRIGGERS = [
+    "nói chuyện tiếng anh", "trò chuyện tiếng anh",
+    "luyện tiếng anh", "luyện nói tiếng anh",
+    "speak english", "practice english",
+    "chat in english", "conversation in english",
+    "talk in english",
+    r"b[àa]n?\s*tiếng\s*anh",   # bằng/bàn/ban tiếng anh
+    r"tiếng\s*anh\s*về",         # "... tiếng anh về ..."
+    r"nói\s*.*tiếng\s*anh",      # "nói ... tiếng anh"
+    r"trò\s*chuyện\s*.*anh",     # "trò chuyện ... anh"
+    r"luyện\s*.*tiếng\s*anh",    # "luyện ... tiếng anh"
+    "bàn tiếng anh",    
+    "ban tiếng anh", 
+    "nói chuyện tiếng anh",
+    "trò chuyện tiếng anh",
+    "bằng tiếng anh",
+    "luyện tiếng anh",
+    "luyện nói tiếng anh",
+    "speak english",
+    "practice english",
+    "chat in english",
+    "conversation in english",
+    "talk in english",
+    "talk to me in english",
+    "let's talk in english",
+]
+STOP_TRIGGERS = [
+    "dừng lại", "thôi rồi", "tạm biệt", "kết thúc",
+    "stop", "exit", "bye", "goodbye", "that's all",
+]
+
+def _detect_intent(text: str) -> dict:
+    t = text.lower().strip()
+
+    for kw in STOP_TRIGGERS:
+        if kw in t:
+            return {"intent": "stop"}
+
+    for kw in EN_CONV_TRIGGERS:
+        if kw in t:
+            # Extract topic: "... về X" hoặc "... about X"
+            topic = None
+            m = re.search(r"(?:về chủ đề|chủ đề|về|about|on the topic of)\s+(.+)", t)
+            if m:
+                topic = m.group(1).strip().rstrip(".,!?")
+            return {"intent": "start_conversation_en", "topic": topic}
+
+    return {"intent": "normal"}
+
+
 # ── Helpers ───────────────────────────────────────────────────────
-def _rms(audio_np: np.ndarray) -> float:
+def _rms(audio_np):
     return float(np.sqrt(np.mean(audio_np.astype(np.float32) ** 2))) / 32768.0
 
-
-def _to_float(audio_np: np.ndarray) -> np.ndarray:
+def _to_float(audio_np):
     return audio_np.astype(np.float32) / 32768.0
 
-
-async def _send_end(ws: WebSocket, lock: asyncio.Lock) -> None:
+async def _send_end(ws, lock):
     async with lock:
         try:
             await ws.send_bytes(b"")
         except Exception:
             pass
 
+async def _send_mode_change(ws, lock, mode: str):
+    """Thông báo ESP32 biết mode đang là gì (để hiển thị LCD)."""
+    async with lock:
+        try:
+            await ws.send_text(json.dumps({"type": "mode_change", "mode": mode}))
+        except Exception:
+            pass
 
-# ── Xử lý 1 utterance (chạy sau khi có đủ audio) ─────────────────
-async def _process_utterance(
-    ws: WebSocket,
-    lock: asyncio.Lock,
-    pcm_int16: np.ndarray,
-) -> None:
-    """STT → LLM → TTS → stream về ESP32."""
 
-    # 1. VAD: bỏ qua nếu quá ngắn hoặc quá yên tĩnh
+# ── Xử lý utterance ──────────────────────────────────────────────
+async def _process_utterance(ws, lock, pcm_int16, session: dict) -> None:
     duration_s = len(pcm_int16) / SAMPLE_RATE
     rms        = _rms(pcm_int16)
-    print(f"[WS] Utterance: {duration_s:.2f}s, RMS={rms:.4f}, "
-          f"{len(pcm_int16)*2} bytes")
+    print(f"[WS] Utterance: {duration_s:.2f}s RMS={rms:.4f}")
 
     if duration_s < MIN_AUDIO_S or rms < VAD_RMS_THRESHOLD:
-        print(f"[WS] Skip (too short or silence)")
+        print("[WS] Skip (too short/silent)")
         await _send_end(ws, lock)
         return
 
-    # 2. Whisper STT
+    # STT
     audio_float = _to_float(pcm_int16)
-    print("[WS] STT start...")
-    text, lang = await asyncio.to_thread(transcribe, audio_float)
+    # text, lang  = await asyncio.to_thread(transcribe, audio_float)
+    # Trong _process_utterance, thay dòng transcribe
+    force = (session["mode"] == "conversation_en")
+    text, lang = await asyncio.to_thread(transcribe, audio_float, force)
     print(f"[WS] STT: '{text}' | lang={lang}")
 
     if not text or not text.strip():
-        print("[WS] Empty STT → END")
-        await _send_end(ws, lock)
-        return
-    # 3. Ollama LLM
-    print("[WS] LLM start...")
-    reply = await asyncio.to_thread(ask_llm, text, lang)           # ← thêm lang
-    print(f"[WS] LLM: '{reply}'")
-
-    
-
-
-    if not reply:
         await _send_end(ws, lock)
         return
 
-    # 4. Gửi text để TFT hiển thị
+    # ── Intent detection ─────────────────────────────────────────
+    intent_result = _detect_intent(text)
+    intent        = intent_result["intent"]
+
+    if intent == "start_conversation_en":
+        topic = intent_result.get("topic")
+        session["mode"]    = "conversation_en"
+        session["topic"]   = topic
+
+        # ── FIX: seed history với context ban đầu ──
+        topic_str = topic if topic else "general conversation"
+        session["history"] = [
+            {
+                "role": "assistant",
+                "content": (
+                    f"Great! Let's practice English together. "
+                    f"Our topic today is: {topic_str}. "
+                    f"I'll help correct any mistakes you make. Let's begin!"
+                )
+            }
+        ]
+        # ───────────────────────────────────────────
+
+        confirm_vi = f"Được rồi, bắt đầu trò chuyện tiếng Anh về chủ đề '{topic}' nhé!" if topic \
+                    else "Được rồi, bắt đầu trò chuyện tiếng Anh nhé!"
+        print(f"[WS] → conversation_en mode | topic={topic}")
+
+        await _send_mode_change(ws, lock, "conversation_en")
+        async with lock:
+            await ws.send_text(json.dumps({"type": "tts_text", "data": confirm_vi},
+                                        ensure_ascii=False))
+        pcm_bytes = await text_to_speech_pcm(confirm_vi, lang="vi")
+        await _stream_pcm(ws, lock, pcm_bytes)
+        await _send_end(ws, lock)
+        return
+
+    if intent == "stop":
+        session["mode"]    = "normal"
+        session["topic"]   = None
+        session["history"] = []
+        confirm = "Okay, đã dừng. Gọi tôi khi cần nhé!"
+        print("[WS] → normal mode")
+
+        await _send_mode_change(ws, lock, "normal")
+        async with lock:
+            await ws.send_text(json.dumps({"type": "tts_text", "data": confirm},
+                                          ensure_ascii=False))
+        pcm_bytes = await text_to_speech_pcm(confirm, lang="vi")
+        await _stream_pcm(ws, lock, pcm_bytes)
+        await _send_end(ws, lock)
+        return
+
+    # ── Xử lý theo mode ──────────────────────────────────────────
+    mode = session["mode"]
+
+    if mode == "conversation_en":
+        reply = await asyncio.to_thread(
+            ask_llm, text, "en",
+            history=session["history"],
+            topic=session["topic"],
+        )
+        # Cập nhật history
+        session["history"].append({"role": "user",      "content": text})
+        session["history"].append({"role": "assistant", "content": reply})
+        # Giới hạn history 10 lượt (~20 entries) tránh context quá dài
+        if len(session["history"]) > 20:
+            session["history"] = session["history"][-20:]
+        reply_lang = "en"
+
+    else:
+        # Normal mode — như cũ
+        reply = await asyncio.to_thread(ask_llm, text, lang)
+        reply_lang = lang
+
+    print(f"[WS] Reply ({mode}): '{reply}'")
+
     async with lock:
         await ws.send_text(json.dumps({"type": "tts_text", "data": reply},
                                       ensure_ascii=False))
-    print("[WS] Sent tts_text frame")
-
-    # 5. TTS → PCM → stream
-    print("[WS] TTS start...")
-    pcm_bytes = await text_to_speech_pcm(reply, lang=lang)
-    print(f"[WS] TTS done: {len(pcm_bytes)} bytes")
+    pcm_bytes = await text_to_speech_pcm(reply, lang=reply_lang)
+    await _stream_pcm(ws, lock, pcm_bytes)
+    await _send_end(ws, lock)
 
 
+async def _stream_pcm(ws, lock, pcm_bytes: bytes) -> None:
     chunks_sent = 0
     for i in range(0, len(pcm_bytes), AUDIO_CHUNK_SIZE):
-        chunk = pcm_bytes[i : i + AUDIO_CHUNK_SIZE]
+        chunk = pcm_bytes[i:i + AUDIO_CHUNK_SIZE]
         async with lock:
             await ws.send_bytes(chunk)
         chunks_sent += 1
-
-        # Delay 80% duration → ESP32 luôn có buffer nhưng không bị flood
         await asyncio.sleep(CHUNK_DURATION_MS * 0.8 / 1000)
-
-    # 6. END signal
-    await _send_end(ws, lock)
     print(f"[WS] Stream done ({chunks_sent} chunks)")
 
 
-# ── WebSocket endpoint ─────────────────────────────────────────────
+# ── WebSocket endpoint ────────────────────────────────────────────
 @router.websocket("/ws/audio")
 async def websocket_endpoint(ws: WebSocket):
     await ws.accept()
-    lock = asyncio.Lock()
+    lock    = asyncio.Lock()
+    session = {"mode": "normal", "topic": None, "history": []}
     print("[WS] Client connected")
 
-    # Buffer tích lũy PCM int16
-    frame_buffer: list[np.ndarray] = []
-    # Task xử lý utterance hiện tại (chờ cho xong trước khi nhận utterance mới)
-    process_task: asyncio.Task | None = None
-    # Timer EOS: reset mỗi khi nhận frame mới
-    eos_event   = asyncio.Event()
-    silence_timer_task: asyncio.Task | None = None
+    frame_buffer       = []
+    process_task       = None
+    eos_event          = asyncio.Event()
+    silence_timer_task = None
 
     def _reset_silence_timer():
         nonlocal silence_timer_task
@@ -149,7 +244,6 @@ async def websocket_endpoint(ws: WebSocket):
         silence_timer_task = asyncio.create_task(_silence_watchdog())
 
     async def _silence_watchdog():
-        """Đặt EOS sau SILENCE_TIMEOUT_S không nhận frame nào."""
         try:
             await asyncio.sleep(SILENCE_TIMEOUT_S)
             eos_event.set()
@@ -157,100 +251,60 @@ async def websocket_endpoint(ws: WebSocket):
             pass
 
     async def _flush_and_process():
-        """Gom buffer hiện tại và xử lý utterance."""
         nonlocal frame_buffer, process_task
-
         if not frame_buffer:
             return
-
-        # Gom tất cả frame thành 1 array
-        utterance = np.concatenate(frame_buffer, axis=0)
+        utterance    = np.concatenate(frame_buffer, axis=0)
         frame_buffer = []
-
-        # Chờ utterance trước xử lý xong (tránh overlap)
         if process_task and not process_task.done():
-            print("[WS] Waiting for previous task to finish...")
             try:
                 await asyncio.wait_for(process_task, timeout=30.0)
             except asyncio.TimeoutError:
-                print("[WS] Previous task timeout — cancelling")
                 process_task.cancel()
-
+        # Truyền session vào để _process_utterance đọc/ghi mode
         process_task = asyncio.create_task(
-            _process_utterance(ws, lock, utterance)
+            _process_utterance(ws, lock, utterance, session)
         )
 
     try:
-        # Loop chính: nhận frame + theo dõi EOS song song
         while True:
-
-            # Chờ frame mới hoặc EOS timeout
             receive_task = asyncio.create_task(ws.receive_bytes())
             eos_task     = asyncio.create_task(eos_event.wait())
-
             done, pending = await asyncio.wait(
-                [receive_task, eos_task],
-                return_when=asyncio.FIRST_COMPLETED,
+                [receive_task, eos_task], return_when=asyncio.FIRST_COMPLETED
             )
-
-            # Cancel task không thắng
             for t in pending:
                 t.cancel()
 
-            # ── EOS timeout ──────────────────────────────────────
             if eos_task in done:
                 if frame_buffer:
-                    total_samples = sum(len(f) for f in frame_buffer)
-                    print(f"[WS] EOS timeout — flush {total_samples} samples "
-                          f"({total_samples/SAMPLE_RATE:.2f}s)")
                     await _flush_and_process()
                 eos_event.clear()
                 continue
 
-            # ── Nhận frame ───────────────────────────────────────
             try:
                 data = receive_task.result()
             except Exception:
-                # receive_bytes raise khi disconnect
                 break
 
-            n = len(data)
-            print(f"[WS] Received {n} bytes")
-
-            # Validate: bỏ qua frame lạ (không phải bội số 2)
-            if n == 0 or n % 2 != 0:
-                print(f"[WS] Bad frame size {n}, skip")
+            if len(data) == 0 or len(data) % 2 != 0:
                 continue
 
-            # Decode int16
             frame = np.frombuffer(data, dtype=np.int16).copy()
-
-            # Accumulate
             frame_buffer.append(frame)
-            total_s = sum(len(f) for f in frame_buffer) / SAMPLE_RATE
-            print(f"[WS] Buffer: {total_s:.2f}s "
-                  f"({sum(len(f)*2 for f in frame_buffer)} bytes)")
-
-            # Reset silence timer mỗi khi có frame
             _reset_silence_timer()
 
     except WebSocketDisconnect:
-        print("[WS] Client disconnected")
-        # Flush buffer nếu còn dữ liệu
+        print("[WS] Disconnected")
         if frame_buffer:
-            total_s = sum(len(f) for f in frame_buffer) / SAMPLE_RATE
-            print(f"[WS] Disconnect flush: {total_s:.2f}s")
             await _flush_and_process()
-
     except Exception as e:
         print(f"[WS] Error: {e}")
         try:
             await _send_end(ws, lock)
         except Exception:
             pass
-
     finally:
-        # Dọn dẹp
         if silence_timer_task:
             silence_timer_task.cancel()
         if process_task and not process_task.done():
