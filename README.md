@@ -28,7 +28,7 @@
 ## Display 
 - 1.54 inch TFT LCD
   
-
+---
 
 #Build Firmware
 
@@ -48,6 +48,7 @@
 - RAG file
 
 ---
+
 #Author
 
 Thanh Sang
