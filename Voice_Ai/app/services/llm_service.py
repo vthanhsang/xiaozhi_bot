@@ -17,15 +17,19 @@ import pytz
 
 from langchain_community.vectorstores import Chroma
 from langchain_huggingface import HuggingFaceEmbeddings
+from app.services.light_service import turn_on, turn_off, get_status
 
 # ════════════════════════════════════════════════════════════════════
 #  ★ ĐỔI Ở ĐÂY ĐỂ SWITCH LLM ★
-LLM_BACKEND = "ollama"   # "gemini" hoặc "ollama"
+# LLM_BACKEND = "gemini"   # "gemini" hoặc "ollama"
+LLM_BACKEND = "ollama" 
 # ════════════════════════════════════════════════════════════════════
 
 # ── Gemini config ─────────────────────────────────────────────────
 GEMINI_API_KEY = "AIzaSyBU8kw4VfZDP0Ji4htfrUM2o3s6-FgDKTA"
-GEMINI_MODEL   = "gemini-2.5-flash"
+# GEMINI_MODEL   = "gemini-2.5-flash"
+GEMINI_MODEL   = "gemini-3.1-flash-lite"
+# GEMINI_MODEL   = "gemini-3.1-flash-lite"
 
 # ── Ollama config ─────────────────────────────────────────────────
 OLLAMA_URL     = "http://localhost:11434/api/chat"
@@ -66,7 +70,18 @@ def _get_db() -> Chroma:
         print(f"[LLM] ChromaDB sẵn sàng — {_db._collection.count()} chunks")
     return _db
 
-
+def _detect_light_intent(text: str) -> str | None:
+    t = text.lower()
+    ON_KEYWORDS  = ["bật đèn", "mở đèn", "turn on the light", "bật điện", "sáng lên"]
+    OFF_KEYWORDS = ["tắt đèn", "tắt điện", "turn off the light", "tối đi"]
+    STATUS_KEYWORDS = ["đèn đang", "trạng thái đèn", "đèn có bật", "light status", "is the light"]
+    if any(k in t for k in ON_KEYWORDS):
+        return "on"
+    if any(k in t for k in OFF_KEYWORDS):
+        return "off"
+    if any(k in t for k in STATUS_KEYWORDS):
+        return "status"
+    return None
 # ── Helpers ───────────────────────────────────────────────────────
 def _get_vietnam_time() -> str:
     tz  = pytz.timezone("Asia/Ho_Chi_Minh")
@@ -293,6 +308,22 @@ def ask_llm(text: str, lang: str = "vi",
     Returns:
         str: Câu trả lời của LLM
     """
+    print(f"[LLM] ask_llm called | text='{text}' | lang={lang}")
+
+    # ── Light control ─────────────────────────────────────────────
+    light = _detect_light_intent(text)
+    print(f"[LLM] light_intent={light}")
+
+    if light == "on":
+        turn_on()
+        return "Đã bật đèn rồi nhé!" if lang != "en" else "Light is on!"
+
+    if light == "off":
+        turn_off()
+        return "Đã tắt đèn rồi nhé!" if lang != "en" else "Light is off!"
+
+    if light == "status":
+        return get_status(lang)
     # ── Conversation EN mode ──────────────────────────────────────
     if lang == "en" and history is not None:
         print(f"[LLM] Conversation EN | topic={topic} | history={len(history)} msgs")

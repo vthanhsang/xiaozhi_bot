@@ -1,5 +1,59 @@
 #fastapi
 uvicorn
 websockets
-#openai-whisper
 edge-tts
+beautifulsoup4 
+requests 
+pytz
+ddgs
+faster_whisper
+ollama
+
+
+
+#RAG
+python-dotenv==1.0.1
+langchain==0.2.2
+langchain-community==0.2.3
+langchain-huggingface
+chromadb==0.5.0
+pypdf==4.2.0
+sentence-transformers
+google-genai
+pytz
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# google-generativeai
+# langchain-google-genai==1.0.5
+
+# update edge-tts lên bản mới nhất
+# pip install --upgrade edge-tts
+
+
+
+# pip install transformers==4.40.0
+
+# change ip mang
+# sudo ip addr flush dev wlp0s20f3
+# sudo ip addr add 192.168.88.120/24 dev wlp0s20f3
+# sudo ip route add default via 192.168.88.1
