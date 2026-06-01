@@ -30,9 +30,9 @@
   
 ---
 
-#Build Firmware
+# Build Firmware
 
-##Requirements
+## Requirements
 
 - ESP-IDF
 - Python 3
@@ -40,7 +40,7 @@
 
 ---
 
-#Future Improvements
+# Future Improvements
 
 - Camera integration
 - Home automation dashboard
