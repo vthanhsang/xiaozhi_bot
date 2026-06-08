@@ -49,6 +49,11 @@
 
 ---
 
+## Flow System
+![System](flow_system.png) 
+
+---
+
 # Author
 
 Thanh Sang
