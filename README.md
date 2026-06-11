@@ -51,7 +51,7 @@
 
 ## Hardware connection diagram
 
-![Hardware connection diagram] (hardware.png)
+![Diagram] (hardware.png)
 
 ## Flow System
 
