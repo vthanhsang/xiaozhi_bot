@@ -29,7 +29,6 @@ Xiaozhi Bot is an embedded voice AI device capable of:
 - Streaming raw audio to a Python server over **WebSocket**
 - Receiving audio responses (TTS PCM) from the server and playing them via MAX98357 speaker
 - Displaying bot status on screen using **LVGL**
-- Controlling IoT devices (lights) via **Firebase Realtime Database**
 - Activation via **Wake Word** (e.g. "Hey Xiaozhi")
 
 ```mermaid
@@ -39,8 +38,6 @@ graph LR
     SRV -->|WebSocket PCM RX| ESP
     ESP -->|I2S| SPK[MAX98357 Speaker]
     ESP -->|SPI| DSP[LCD Display\nLVGL]
-    ESP -->|Firebase Poll| FB[(Firebase RTDB)]
-    FB -->|state| LED[LED / Relay]
 ```
 
 ---
@@ -54,7 +51,6 @@ graph LR
 | Amplifier + Speaker | MAX98357A | I2S |
 | Display | SPI LCD (ST7789 / ILI9341) | SPI + LVGL |
 | Button | GPIO boot button | GPIO |
-| LED / Relay | — | GPIO |
 
 ### I2S Microphone Pinout (INMP441)
 
@@ -340,22 +336,6 @@ sequenceDiagram
 > TX format: raw PCM 16kHz mono s16le, 320 samples per frame  
 > RX format: raw PCM chunks + empty bytes as end-of-stream signal
 
-### Firebase IoT Control Flow
-
-```mermaid
-sequenceDiagram
-    participant SRV as Python Server
-    participant FB as Firebase RTDB
-    participant ESP as ESP32-S3 (light)
-
-    SRV->>FB: SET /devices/light/state = "on"
-    loop Poll every 500ms
-        ESP->>FB: GET /devices/light/state
-        FB-->>ESP: "on"
-        ESP->>ESP: digitalWrite(LED, HIGH)
-    end
-```
-
 ### I2C (additional sensors)
 
 ```text
@@ -388,6 +368,16 @@ graph TD
 | `ws_task` | 8192 | 4 | Core 0 | Send and receive PCM via WebSocket |
 | `play_task` | 6144 | 2 | Core 1 | Play audio via I2S MAX98357 |
 | `display_task` | 4096 | 5 | Core 1 | Update LVGL UI |
+
+### Detailed Flow Diagrams
+
+| Diagram | Preview |
+|---|---|
+| Audio flow | ![Audio Flow](images/Flow_Audio.png) |
+| Microphone task | ![Mic Flow](images/Flow_Mic.png) |
+| WebSocket task | ![WebSocket Flow](images/Flow_WS.png) |
+| Display task | ![Display Flow](images/Flow_Display.png) |
+| RTOS task map | ![Task RTOS](images/task_RTOS.png) |
 
 ---
 
@@ -452,4 +442,3 @@ xiaozhi_bot/
 | WebSocket fails to connect | Server not running or wrong IP | Verify server URI in `app_config.h` |
 | Wake word not detected | Model not flashed to `model` partition | Reflash `wakeword.bin` |
 | Task WDT triggered | Task blocking too long | Increase WDT timeout or disable during mount |
-| Firebase poll fails | Wrong API key or DB rules blocking | Check key and set rules `".read": true` |
