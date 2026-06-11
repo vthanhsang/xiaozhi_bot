@@ -17,6 +17,7 @@
 - [Protocols & Data Flow](#protocols--data-flow)
 - [FreeRTOS Tasks](#freertos-tasks)
 - [Project Structure](#project-structure)
+- [Troubleshooting](#troubleshooting)
 
 ---
 
@@ -30,6 +31,17 @@ Xiaozhi Bot is an embedded voice AI device capable of:
 - Displaying bot status on screen using **LVGL**
 - Controlling IoT devices (lights) via **Firebase Realtime Database**
 - Activation via **Wake Word** (e.g. "Hey Xiaozhi")
+
+```mermaid
+graph LR
+    MIC[INMP441 Mic] -->|I2S| ESP[ESP32-S3]
+    ESP -->|WebSocket PCM TX| SRV[Python Server\nSTT → LLM → TTS]
+    SRV -->|WebSocket PCM RX| ESP
+    ESP -->|I2S| SPK[MAX98357 Speaker]
+    ESP -->|SPI| DSP[LCD Display\nLVGL]
+    ESP -->|Firebase Poll| FB[(Firebase RTDB)]
+    FB -->|state| LED[LED / Relay]
+```
 
 ---
 
@@ -66,22 +78,38 @@ Xiaozhi Bot is an embedded voice AI device capable of:
 
 ## Software Architecture
 
-```
-┌──────────────────────────────────────────────────────┐
-│                   Application Layer                   │
-│   main.cpp → initializes all tasks & peripherals     │
-├──────────────┬───────────────┬───────────────────────┤
-│  Audio Task  │  Display Task │  WebSocket Task       │
-│  (FreeRTOS)  │  (FreeRTOS)   │  (FreeRTOS)          │
-├──────────────┴───────────────┴───────────────────────┤
-│              Driver / Service Layer                   │
-│  i2s_mic.cpp · i2s_spk.cpp · ws_client.cpp          │
-│  · wake_word.cpp · lvgl_ui.cpp                      │
-├──────────────────────────────────────────────────────┤
-│              ESP-IDF Components                       │
-│  driver/i2s · esp_websocket_client · esp_http_client │
-│  nvs_flash · spiffs · fatfs · lvgl                  │
-└──────────────────────────────────────────────────────┘
+```mermaid
+graph TD
+    subgraph APP["Application Layer"]
+        MAIN[main.cpp\nInit tasks & peripherals]
+    end
+
+    subgraph TASKS["FreeRTOS Tasks"]
+        MIC[mic_task\nCore 0 · P3]
+        WS[ws_task\nCore 0 · P4]
+        PLAY[play_task\nCore 1 · P2]
+        DISP[display_task\nCore 1 · P5]
+    end
+
+    subgraph DRV["Driver / Service Layer"]
+        I2S[i2s_driver]
+        WIFI[wifi]
+        WK[wake_words]
+        DTFT[display_TFT]
+        APPST[app_state]
+    end
+
+    subgraph IDF["ESP-IDF Components"]
+        EIDF[driver/i2s · esp_websocket_client\nnvs_flash · spiffs · fatfs · lvgl]
+    end
+
+    MAIN --> MIC & WS & PLAY & DISP
+    MIC --> I2S & WK
+    WS --> WIFI
+    PLAY --> I2S
+    DISP --> DTFT
+    MIC & WS & PLAY & DISP --> APPST
+    I2S & WIFI & WK & DTFT --> EIDF
 ```
 
 ---
@@ -90,7 +118,7 @@ Xiaozhi Bot is an embedded voice AI device capable of:
 
 File: `partitions.csv`
 
-```
+```text
 # Name,      Type, SubType,  Offset,    Size
 nvs,          data, nvs,      0x9000,    0x6000
 phy_init,     data, phy,      0xf000,    0x1000
@@ -136,7 +164,6 @@ cd xiaozhi-bot
 ### 3. Update dependencies
 
 ```bash
-# Update components from idf_component.yml
 idf.py update-dependencies
 ```
 
@@ -156,7 +183,7 @@ idf.py menuconfig
 
 ### Flash & Memory
 
-```
+```text
 Serial flasher config
   └── Flash size → 16MB
 
@@ -167,7 +194,7 @@ Component config → ESP32S3-Specific
 
 ### Partition Table
 
-```
+```text
 Partition Table
   └── Partition Table → Custom partition table CSV
   └── Custom partition CSV file → partitions.csv
@@ -175,7 +202,7 @@ Partition Table
 
 ### WiFi & Network
 
-```
+```text
 Component config → Wi-Fi
   └── WiFi static RX buffer number → 16
   └── WiFi dynamic RX buffer number → 32
@@ -186,7 +213,7 @@ Component config → LWIP
 
 ### WebSocket
 
-```
+```text
 Component config → ESP Websocket Client
   └── Enable WebSocket Client → ON
   └── WebSocket buffer size → 8192
@@ -194,7 +221,7 @@ Component config → ESP Websocket Client
 
 ### I2S Audio
 
-```
+```text
 Component config → Driver Configurations
   └── I2S Configuration
       └── Enable I2S → ON
@@ -202,7 +229,7 @@ Component config → Driver Configurations
 
 ### LVGL Display
 
-```
+```text
 Component config → LVGL configuration
   └── Enable LVGL → ON
   └── Color depth → 16 (RGB565)
@@ -213,7 +240,7 @@ Component config → LVGL configuration
 
 ### Wake Word (ESP-SR)
 
-```
+```text
 Component config → ESP Speech Recognition
   └── Wake Word Engine → WakeNet
   └── Wake Word Model → wn9_hilexin (or custom trained model)
@@ -222,7 +249,7 @@ Component config → ESP Speech Recognition
 
 ### FreeRTOS
 
-```
+```text
 Component config → FreeRTOS
   └── Tick rate (Hz) → 1000
   └── Enable FreeRTOS trace → OFF (production)
@@ -234,7 +261,7 @@ Component config → ESP System Settings
 
 ### NVS Encryption (optional)
 
-```
+```text
 Component config → NVS
   └── Enable NVS encryption → ON (production)
 ```
@@ -296,55 +323,77 @@ idf.py -p /dev/ttyACM0 flash monitor
 
 ### WebSocket Audio Flow
 
-```
-┌──────────┐   PCM 16kHz mono s16le    ┌──────────────┐
-│ ESP32-S3 │ ────────────────────────► │ Python Server│
-│          │                           │ (STT→LLM→TTS)│
-│          │ ◄──────────────────────── │              │
-└──────────┘   PCM 16kHz mono s16le    └──────────────┘
+```mermaid
+sequenceDiagram
+    participant ESP as ESP32-S3
+    participant SRV as Python Server
 
-Endpoint : ws://server_ip:8000/ws/audio
-TX format: raw PCM bytes, 320 samples/frame (20ms)
-RX format: raw PCM bytes chunks + b"" (end signal)
+    ESP->>SRV: Connect ws://server_ip:8000/ws/audio
+    loop Voice session
+        ESP->>SRV: PCM frames (320 samples / 20ms)
+        SRV->>SRV: STT → LLM → TTS
+        SRV->>ESP: PCM chunks (4096 bytes each)
+        SRV->>ESP: b"" (end signal)
+    end
 ```
 
-> See diagrams: `images/Flow_WS.png` · `images/Flow_Audio.png`
+> TX format: raw PCM 16kHz mono s16le, 320 samples per frame  
+> RX format: raw PCM chunks + empty bytes as end-of-stream signal
+
+### Firebase IoT Control Flow
+
+```mermaid
+sequenceDiagram
+    participant SRV as Python Server
+    participant FB as Firebase RTDB
+    participant ESP as ESP32-S3 (light)
+
+    SRV->>FB: SET /devices/light/state = "on"
+    loop Poll every 500ms
+        ESP->>FB: GET /devices/light/state
+        FB-->>ESP: "on"
+        ESP->>ESP: digitalWrite(LED, HIGH)
+    end
+```
 
 ### I2C (additional sensors)
 
-```
+```text
 ESP32-S3 GPIO 8  → SDA
 ESP32-S3 GPIO 9  → SCL
 Speed: 400kHz (Fast mode)
 ```
 
+---
+
 ## FreeRTOS Tasks
 
-> See full diagram: `images/task_RTOS.png`
+```mermaid
+graph TD
+    MAIN[main.cpp] --> MIC & WS & PLAY & DISP
+
+    MIC["mic_task\nCore 0 · Priority 3 · Stack 8192\nI2S capture + wake word detection"]
+    WS["ws_task\nCore 0 · Priority 4 · Stack 8192\nWebSocket send & receive PCM"]
+    PLAY["play_task\nCore 1 · Priority 2 · Stack 6144\nI2S playback via MAX98357"]
+    DISP["display_task\nCore 1 · Priority 5 · Stack 4096\nLVGL UI update"]
+
+    MIC -->|audio_queue| WS
+    WS -->|pcm_queue| PLAY
+    MIC & WS & PLAY & DISP -->|EventGroup| APPST[app_state]
+```
 
 | Task | Stack | Priority | Core | Description |
 |---|---|---|---|---|
-| `mic_task` | 4096 | 5 | Core 1 | I2S audio capture, wake word detection |
-| `ws_send_task` | 4096 | 4 | Core 1 | Send PCM to server via WebSocket |
-| `ws_recv_task` | 4096 | 4 | Core 0 | Receive PCM from server |
-| `spk_task` | 4096 | 5 | Core 0 | Play audio via I2S MAX98357 |
-| `display_task` | 8192 | 2 | Core 0 | Update LVGL UI |
-
-### Inter-task Communication
-
-```
-mic_task ──[xQueue: audio_q]──► ws_send_task
-ws_recv_task ──[xQueue: spk_q]──► spk_task
-State changes ──[EventGroup]──► display_task
-```
-
-> See diagrams: `images/Flow_Mic.png` · `images/Flow_Display.png`
+| `mic_task` | 8192 | 3 | Core 0 | I2S audio capture, wake word detection |
+| `ws_task` | 8192 | 4 | Core 0 | Send and receive PCM via WebSocket |
+| `play_task` | 6144 | 2 | Core 1 | Play audio via I2S MAX98357 |
+| `display_task` | 4096 | 5 | Core 1 | Update LVGL UI |
 
 ---
 
 ## Project Structure
 
-```
+```text
 xiaozhi_bot/
 ├── CMakeLists.txt
 ├── partitions.csv
@@ -373,21 +422,18 @@ xiaozhi_bot/
 │   ├── mic/
 │   │   ├── mic_task.cpp
 │   │   └── mic_task.h
-│   │
 │   ├── play_audio/
 │   │   ├── play_task.cpp
 │   │   └── play_task.h
-│   │
 │   └── websocket/
 │       ├── ws_task.cpp
 │       └── ws_task.h
 │
-│
 ├── wake_words/
-│    ├── wk.cpp
-│    └── wk.h
+│   ├── wk.cpp
+│   └── wk.h
 │
-└── images/                    # Flow diagrams
+└── images/
     ├── Flow_Audio.png
     ├── Flow_Display.png
     ├── Flow_Mic.png
@@ -397,13 +443,13 @@ xiaozhi_bot/
 
 ---
 
-
 ## Troubleshooting
 
 | Error | Cause | Fix |
 |---|---|---|
 | SPIFFS mount hangs at boot | Flash dirty from previous format | Run `idf.py erase-flash` then reflash |
 | No audio / distorted sound | Wrong `bit_shift` or `ws_pol` config | Check I2S config, try `bit_shift=true` |
-| WebSocket fails to connect | Server not running or wrong IP | Verify `WS_SERVER_URI` in config |
+| WebSocket fails to connect | Server not running or wrong IP | Verify server URI in `app_config.h` |
 | Wake word not detected | Model not flashed to `model` partition | Reflash `wakeword.bin` |
-| Task WDT triggered | Task blocking too long (SPIFFS scan) | Increase timeout or disable WDT during mount |
+| Task WDT triggered | Task blocking too long | Increase WDT timeout or disable during mount |
+| Firebase poll fails | Wrong API key or DB rules blocking | Check key and set rules `".read": true` |
