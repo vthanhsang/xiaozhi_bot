@@ -1,6 +1,409 @@
-idf.py set-target esp32s3   # chỉ cần làm 1 lần
-idf.py build
-idf.py flash
+# Xiaozhi Bot — ESP32-S3 Embedded Firmware
 
+> Voice AI bot running on ESP32-S3, communicating with a Python server via WebSocket.  
+> Language: **C++** · Framework: **ESP-IDF** · RTOS: **FreeRTOS**
+
+---
+
+## Table of Contents
+
+- [Overview](#overview)
+- [Hardware](#hardware)
+- [Software Architecture](#software-architecture)
+- [Partition Table](#partition-table)
+- [Environment Setup](#environment-setup)
+- [Project Configuration (menuconfig)](#project-configuration-menuconfig)
+- [Build & Flash](#build--flash)
+- [Protocols & Data Flow](#protocols--data-flow)
+- [FreeRTOS Tasks](#freertos-tasks)
+- [Project Structure](#project-structure)
+
+---
+
+## Overview
+
+Xiaozhi Bot is an embedded voice AI device capable of:
+
+- Capturing voice input via I2S microphone
+- Streaming raw audio to a Python server over **WebSocket**
+- Receiving audio responses (TTS PCM) from the server and playing them via MAX98357 speaker
+- Displaying bot status on screen using **LVGL**
+- Controlling IoT devices (lights) via **Firebase Realtime Database**
+- Activation via **Wake Word** (e.g. "Hey Xiaozhi")
+
+---
+
+## Hardware
+
+| Component | Chip / Module | Interface |
+|---|---|---|
+| Main MCU | ESP32-S3 (16MB Flash, 8MB PSRAM) | — |
+| Microphone | INMP441 | I2S |
+| Amplifier + Speaker | MAX98357A | I2S |
+| Display | SPI LCD (ST7789 / ILI9341) | SPI + LVGL |
+| Button | GPIO boot button | GPIO |
+| LED / Relay | — | GPIO |
+
+### I2S Microphone Pinout (INMP441)
+
+| INMP441 | ESP32-S3 GPIO |
+|---|---|
+| SCK (BCLK) | GPIO 12 |
+| WS (LRC) | GPIO 11 |
+| SD (DOUT) | GPIO 10 |
+| L/R | GND (mono left) |
+
+### I2S Speaker Pinout (MAX98357)
+
+| MAX98357 | ESP32-S3 GPIO |
+|---|---|
+| BCLK | GPIO 15 |
+| LRC | GPIO 16 |
+| DIN | GPIO 7 |
+| SD\_MODE | GPIO 46 |
+
+---
+
+## Software Architecture
+
+```
+┌──────────────────────────────────────────────────────┐
+│                   Application Layer                   │
+│   main.cpp → initializes all tasks & peripherals     │
+├──────────────┬───────────────┬───────────────────────┤
+│  Audio Task  │  Display Task │  WebSocket Task       │
+│  (FreeRTOS)  │  (FreeRTOS)   │  (FreeRTOS)          │
+├──────────────┴───────────────┴───────────────────────┤
+│              Driver / Service Layer                   │
+│  i2s_mic.cpp · i2s_spk.cpp · ws_client.cpp          │
+│  · wake_word.cpp · lvgl_ui.cpp                      │
+├──────────────────────────────────────────────────────┤
+│              ESP-IDF Components                       │
+│  driver/i2s · esp_websocket_client · esp_http_client │
+│  nvs_flash · spiffs · fatfs · lvgl                  │
+└──────────────────────────────────────────────────────┘
+```
+
+---
+
+## Partition Table
+
+File: `partitions.csv`
+
+```
+# Name,      Type, SubType,  Offset,    Size
+nvs,          data, nvs,      0x9000,    0x6000
+phy_init,     data, phy,      0xf000,    0x1000
+factory,      app,  factory,  0x10000,   0x300000
+model,        data, spiffs,   0x310000,  0x400000
+storage,      data, fat,      0x710000,  0x0F0000
+```
+
+| Partition | Purpose |
+|---|---|
+| `nvs` | Stores WiFi credentials and configuration |
+| `phy_init` | RF calibration data |
+| `factory` | Main firmware (3MB) |
+| `model` | Wake word model files (SPIFFS, 4MB) |
+| `storage` | Audio cache and logs (FAT, ~1MB) |
+
+> Total: 16MB Flash — configure in `menuconfig` under `Serial flasher config → Flash size → 16MB`
+
+---
+
+## Environment Setup
+
+### 1. Install ESP-IDF
+
+```bash
+# Clone ESP-IDF v5.x
+git clone --recursive https://github.com/espressif/esp-idf.git ~/esp/esp-idf
+cd ~/esp/esp-idf
+./install.sh esp32s3
+
+# Or if already available at /home/workspace/esp-idf
 source /home/workspace/esp-idf/export.sh
+```
+
+### 2. Clone the project
+
+```bash
+git clone https://github.com/vthanhsang/xiaozhi.git
+git checkout feature/app_esp32
+cd xiaozhi-bot
+```
+
+### 3. Update dependencies
+
+```bash
+# Update components from idf_component.yml
+idf.py update-dependencies
+```
+
+### 4. Set target
+
+```bash
+idf.py set-target esp32s3
+```
+
+---
+
+## Project Configuration (menuconfig)
+
+```bash
+idf.py menuconfig
+```
+
+### Flash & Memory
+
+```
+Serial flasher config
+  └── Flash size → 16MB
+
+Component config → ESP32S3-Specific
+  └── Support for external, SPI-connected RAM → Enable
+      └── SPI RAM config → 8MB PSRAM
+```
+
+### Partition Table
+
+```
+Partition Table
+  └── Partition Table → Custom partition table CSV
+  └── Custom partition CSV file → partitions.csv
+```
+
+### WiFi & Network
+
+```
+Component config → Wi-Fi
+  └── WiFi static RX buffer number → 16
+  └── WiFi dynamic RX buffer number → 32
+
+Component config → LWIP
+  └── Enable SO_REUSEADDR → ON
+```
+
+### WebSocket
+
+```
+Component config → ESP Websocket Client
+  └── Enable WebSocket Client → ON
+  └── WebSocket buffer size → 8192
+```
+
+### I2S Audio
+
+```
+Component config → Driver Configurations
+  └── I2S Configuration
+      └── Enable I2S → ON
+```
+
+### LVGL Display
+
+```
+Component config → LVGL configuration
+  └── Enable LVGL → ON
+  └── Color depth → 16 (RGB565)
+  └── Horizontal resolution → 240
+  └── Vertical resolution → 240
+  └── Memory size (kB) → 64
+```
+
+### Wake Word (ESP-SR)
+
+```
+Component config → ESP Speech Recognition
+  └── Wake Word Engine → WakeNet
+  └── Wake Word Model → wn9_hilexin (or custom trained model)
+  └── Enable AFE (Audio Front End) → ON
+```
+
+### FreeRTOS
+
+```
+Component config → FreeRTOS
+  └── Tick rate (Hz) → 1000
+  └── Enable FreeRTOS trace → OFF (production)
+
+Component config → ESP System Settings
+  └── Task Watchdog timeout (s) → 30
+  └── Main task stack size → 8192
+```
+
+### NVS Encryption (optional)
+
+```
+Component config → NVS
+  └── Enable NVS encryption → ON (production)
+```
+
+---
+
+## Build & Flash
+
+### Source environment (required once per terminal session)
+
+```bash
+source /home/workspace/esp-idf/export.sh
+```
+
+### Build
+
+```bash
 idf.py build
+```
+
+### Flash and monitor
+
+```bash
+idf.py -p /dev/ttyACM0 flash monitor
+```
+
+### Monitor only (no flash)
+
+```bash
+idf.py -p /dev/ttyACM0 monitor
+```
+
+### Flash individual partitions
+
+```bash
+# Flash firmware only
+idf.py -p /dev/ttyACM0 app-flash
+
+# Flash wake word model into 'model' partition
+parttool.py -p /dev/ttyACM0 write_partition \
+  --partition-name model \
+  --input model/wakeword.bin
+
+# Erase storage partition
+parttool.py -p /dev/ttyACM0 erase_partition \
+  --partition-name storage
+```
+
+### Erase entire flash (full reset)
+
+```bash
+idf.py -p /dev/ttyACM0 erase-flash
+idf.py -p /dev/ttyACM0 flash monitor
+```
+
+---
+
+## Protocols & Data Flow
+
+### WebSocket Audio Flow
+
+```
+┌──────────┐   PCM 16kHz mono s16le    ┌──────────────┐
+│ ESP32-S3 │ ────────────────────────► │ Python Server│
+│          │                           │ (STT→LLM→TTS)│
+│          │ ◄──────────────────────── │              │
+└──────────┘   PCM 16kHz mono s16le    └──────────────┘
+
+Endpoint : ws://server_ip:8000/ws/audio
+TX format: raw PCM bytes, 320 samples/frame (20ms)
+RX format: raw PCM bytes chunks + b"" (end signal)
+```
+
+> See diagrams: `images/Flow_WS.png` · `images/Flow_Audio.png`
+
+### I2C (additional sensors)
+
+```
+ESP32-S3 GPIO 8  → SDA
+ESP32-S3 GPIO 9  → SCL
+Speed: 400kHz (Fast mode)
+```
+
+## FreeRTOS Tasks
+
+> See full diagram: `images/task_RTOS.png`
+
+| Task | Stack | Priority | Core | Description |
+|---|---|---|---|---|
+| `mic_task` | 4096 | 5 | Core 1 | I2S audio capture, wake word detection |
+| `ws_send_task` | 4096 | 4 | Core 1 | Send PCM to server via WebSocket |
+| `ws_recv_task` | 4096 | 4 | Core 0 | Receive PCM from server |
+| `spk_task` | 4096 | 5 | Core 0 | Play audio via I2S MAX98357 |
+| `display_task` | 8192 | 2 | Core 0 | Update LVGL UI |
+
+### Inter-task Communication
+
+```
+mic_task ──[xQueue: audio_q]──► ws_send_task
+ws_recv_task ──[xQueue: spk_q]──► spk_task
+State changes ──[EventGroup]──► display_task
+```
+
+> See diagrams: `images/Flow_Mic.png` · `images/Flow_Display.png`
+
+---
+
+## Project Structure
+
+```
+xiaozhi_bot/
+├── CMakeLists.txt
+├── partitions.csv
+├── sdkconfig
+├── idf_component.yml
+│
+├── main.cpp                    # Entry point
+│
+├── app/
+│   ├── app_state.cpp
+│   └── app_state.h
+│
+├── driver/
+│   ├── i2s_driver.cpp
+│   └── i2s_driver.h
+│
+├── network/
+│   ├── wifi.cpp
+│   └── wifi.h
+│
+├── display/
+│   ├── display_TFT.cpp
+│   └── display_TFT.h
+│
+├── tasks/
+│   ├── mic/
+│   │   ├── mic_task.cpp
+│   │   └── mic_task.h
+│   │
+│   ├── play_audio/
+│   │   ├── play_task.cpp
+│   │   └── play_task.h
+│   │
+│   └── websocket/
+│       ├── ws_task.cpp
+│       └── ws_task.h
+│
+│
+├── wake_words/
+│    ├── wk.cpp
+│    └── wk.h
+│
+└── images/                    # Flow diagrams
+    ├── Flow_Audio.png
+    ├── Flow_Display.png
+    ├── Flow_Mic.png
+    ├── Flow_WS.png
+    └── task_RTOS.png
+```
+
+---
+
+
+## Troubleshooting
+
+| Error | Cause | Fix |
+|---|---|---|
+| SPIFFS mount hangs at boot | Flash dirty from previous format | Run `idf.py erase-flash` then reflash |
+| No audio / distorted sound | Wrong `bit_shift` or `ws_pol` config | Check I2S config, try `bit_shift=true` |
+| WebSocket fails to connect | Server not running or wrong IP | Verify `WS_SERVER_URI` in config |
+| Wake word not detected | Model not flashed to `model` partition | Reflash `wakeword.bin` |
+| Task WDT triggered | Task blocking too long (SPIFFS scan) | Increase timeout or disable WDT during mount |
