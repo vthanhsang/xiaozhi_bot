@@ -373,11 +373,12 @@ graph TD
 
 | Diagram | Preview |
 |---|---|
+| RTOS task map | ![Task RTOS](images/task_RTOS.png) |
 | Audio flow | ![Audio Flow](images/Flow_Audio.png) |
 | Microphone task | ![Mic Flow](images/Flow_Mic.png) |
 | WebSocket task | ![WebSocket Flow](images/Flow_WS.png) |
 | Display task | ![Display Flow](images/Flow_Display.png) |
-| RTOS task map | ![Task RTOS](images/task_RTOS.png) |
+
 
 ---
 
