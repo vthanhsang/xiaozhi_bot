@@ -49,7 +49,12 @@
 
 ---
 
+## Hardware connection diagram
+
+![Hardware connection diagram] (hardware.png)
+
 ## Flow System
+
 ![System](flow_system.png) 
 
 ---
