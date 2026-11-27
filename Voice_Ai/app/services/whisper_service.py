@@ -1,28 +1,41 @@
-# whisper_service.py
-from faster_whisper import WhisperModel
+# app/services/whisper_service.py
 import re
+from faster_whisper import WhisperModel
 
-model = WhisperModel("medium", device="cpu", compute_type="int8")
+from app.core import config as cfg
 
-_NOISE_PATTERNS = [
-    r"^[.,!?\s]+$",
-    r"^(ừ+|ờ+|à+|uh+|hm+)$",
-]
+try:
+    model = WhisperModel(
+        cfg.WHISPER_MODEL_SIZE,
+        device="cuda",
+        compute_type="float16",
+    )
+    print("[Whisper] Initialized on NVIDIA GPU (CUDA)")
+
+except Exception as e:
+    print(f"[Whisper] CUDA initialization failed: {e}")
+    print("[Whisper] Falling back to CPU...")
+
+    model = WhisperModel(
+        cfg.WHISPER_MODEL_SIZE,
+        device="cpu",
+        compute_type="int8",
+    )
+    print("[Whisper] Initialized on CPU (INT8)")
+
 
 def _is_hallucination(text: str) -> bool:
     t = text.strip().lower()
     if len(t) < 3:
         return True
-    for p in _NOISE_PATTERNS:
-        if re.search(p, t, re.IGNORECASE):
-            return True
-    return False
+    return any(re.search(p, t, re.IGNORECASE) for p in cfg.WHISPER_NOISE_PATTERNS)
+
 
 def _detect_lang_from_text(text: str) -> str:
     """Detect lang từ ký tự — fallback khi Whisper nhầm."""
-    vietnamese_chars = set("àáâãèéêìíòóôõùúýăđơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ")
-    vi_count = sum(1 for c in text.lower() if c in vietnamese_chars)
-    return "vi" if vi_count > 0 else "en"
+    has_vi = any(c in cfg.VIETNAMESE_CHARS for c in text.lower())
+    return "vi" if has_vi else "en"
+
 
 def transcribe(audio_np, force_accept_lang: bool = False) -> tuple[str, str]:
     """
@@ -30,20 +43,17 @@ def transcribe(audio_np, force_accept_lang: bool = False) -> tuple[str, str]:
         force_accept_lang: True khi đang conversation_en
                            → không filter lang, cứ lấy text
     """
-    if len(audio_np) < 16000:
+    if len(audio_np) < cfg.WHISPER_MIN_SAMPLES:
         return "", "vi"
 
     segments, info = model.transcribe(
         audio_np,
         language=None,
-        beam_size=5,
-        no_speech_threshold=0.5,
+        beam_size=cfg.WHISPER_BEAM_SIZE,
+        no_speech_threshold=cfg.WHISPER_NO_SPEECH_THRESHOLD,
         condition_on_previous_text=False,
         vad_filter=True,
-        vad_parameters=dict(
-            min_silence_duration_ms=300,
-            speech_pad_ms=100,
-        ),
+        vad_parameters=cfg.WHISPER_VAD_PARAMS,
         temperature=0.0,
     )
 
@@ -58,16 +68,13 @@ def transcribe(audio_np, force_accept_lang: bool = False) -> tuple[str, str]:
         print("  Whisper filtered (hallucination)")
         return "", "vi"
 
-    # Conversation EN mode → không filter, detect lang từ text
     if force_accept_lang:
         lang = _detect_lang_from_text(text)
         print(f"  Whisper forced accept → lang={lang}")
         return text, lang
 
-    # Normal mode → chỉ chấp nhận vi/en
-    if detected_lang not in ("vi", "en"):
-        # Prob thấp → uncertain, thử detect từ text
-        if lang_prob < 0.6:
+    if detected_lang not in cfg.WHISPER_SUPPORTED_LANGS:
+        if lang_prob < cfg.WHISPER_LANG_CONFIDENCE_MIN:
             lang = _detect_lang_from_text(text)
             print(f"  Whisper uncertain ({detected_lang} {lang_prob:.2f}) → fallback lang={lang}")
             return text, lang

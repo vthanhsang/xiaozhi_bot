@@ -1,58 +1,48 @@
+# app/services/llm_service.py
 """
-LLM Service — Gemini + Ollama + RAG + Bilingual (vi/en) + Conversation mode
+LLM Service — Gemini (chính, online) + Ollama (dự phòng, offline) + Bilingual + Conversation
 Luồng:
   ask_llm(text, lang, history, topic)
-    ├── lang=="en" + history  → Conversation EN mode (giữ context)
-    ├── có context ChromaDB   → RAG mode
-    └── không có context      → Direct mode
-
-LLM_BACKEND = "gemini" hoặc "ollama"
+    ├── light intent          → điều khiển đèn
+    ├── lang=="en" + history  → Conversation EN
+    └── còn lại               → Direct
+  Mỗi nhánh: thử Gemini → lỗi thì Ollama (offline)
 """
-
+import time
 import requests
+import pytz
+from datetime import datetime
+
 from google import genai
 from google.genai import types
-from datetime import datetime
-import pytz
-
 from langchain_community.vectorstores import Chroma
 from langchain_huggingface import HuggingFaceEmbeddings
-from app.services.light_service import turn_on, turn_off, get_status
 
-# ════════════════════════════════════════════════════════════════════
-#  ★ ĐỔI Ở ĐÂY ĐỂ SWITCH LLM ★
-# LLM_BACKEND = "gemini"   # "gemini" hoặc "ollama"
-LLM_BACKEND = "ollama" 
-# ════════════════════════════════════════════════════════════════════
+from app.core import config as cfg
+from app.services.light_service import (
+    turn_on, turn_off, get_status, reply_on, reply_off,
+)
 
-# ── Gemini config ─────────────────────────────────────────────────
-GEMINI_API_KEY = "AIzaSyBU8kw4VfZDP0Ji4htfrUM2o3s6-FgDKTA"
-# GEMINI_MODEL   = "gemini-2.5-flash"
-GEMINI_MODEL   = "gemini-3.1-flash-lite"
-# GEMINI_MODEL   = "gemini-3.1-flash-lite"
+# ── Singletons / state ────────────────────────────────────────────
+_gemini_client    = None
+_embedder         = None
+_db               = None
+_model_down_until: dict[str, float] = {} 
 
-# ── Ollama config ─────────────────────────────────────────────────
-OLLAMA_URL     = "http://localhost:11434/api/chat"
-OLLAMA_MODEL   = "qwen2.5:1.5b"
-OLLAMA_OPTIONS = {"temperature": 0.7, "num_predict": 100, "num_ctx": 1024}
-OLLAMA_TIMEOUT = 15
 
-# ── RAG config ────────────────────────────────────────────────────
-CHROMA_PATH          = "data/chroma"
-EMBEDDING_MODEL      = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
-TOP_K                = 5
-SIMILARITY_THRESHOLD = 0.4
-
-# ── Singletons ────────────────────────────────────────────────────
-_gemini_client = None
-_embedder      = None
-_db            = None
+def _lk(lang: str) -> str:
+    return "en" if lang == "en" else "vi"
 
 
 def _get_gemini_client():
     global _gemini_client
     if _gemini_client is None:
-        _gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+        if not cfg.GEMINI_API_KEY:
+            raise RuntimeError("Thiếu GEMINI_API_KEY (đặt trong .env hoặc biến môi trường)")
+        _gemini_client = genai.Client(
+            api_key=cfg.GEMINI_API_KEY,
+            http_options=types.HttpOptions(timeout=int(max(cfg.GEMINI_TIMEOUT_S, 10) * 1000)),  # ms
+        )
     return _gemini_client
 
 
@@ -61,46 +51,39 @@ def _get_db() -> Chroma:
     if _db is None:
         print("[LLM] Load embedding model...")
         _embedder = HuggingFaceEmbeddings(
-            model_name=EMBEDDING_MODEL,
-            model_kwargs={"device": "cpu"},
+            model_name=cfg.EMBEDDING_MODEL,
+            model_kwargs={"device": cfg.EMBEDDING_DEVICE},
             encode_kwargs={"normalize_embeddings": True},
         )
         print("[LLM] Load ChromaDB...")
-        _db = Chroma(persist_directory=CHROMA_PATH, embedding_function=_embedder)
+        _db = Chroma(persist_directory=cfg.CHROMA_PATH, embedding_function=_embedder)
         print(f"[LLM] ChromaDB sẵn sàng — {_db._collection.count()} chunks")
     return _db
 
+
+# ── Helpers ───────────────────────────────────────────────────────
 def _detect_light_intent(text: str) -> str | None:
     t = text.lower()
-    ON_KEYWORDS  = ["bật đèn", "mở đèn", "turn on the light", "bật điện", "sáng lên"]
-    OFF_KEYWORDS = ["tắt đèn", "tắt điện", "turn off the light", "tối đi"]
-    STATUS_KEYWORDS = ["đèn đang", "trạng thái đèn", "đèn có bật", "light status", "is the light"]
-    if any(k in t for k in ON_KEYWORDS):
+    if any(k in t for k in cfg.LIGHT_ON_KEYWORDS):
         return "on"
-    if any(k in t for k in OFF_KEYWORDS):
+    if any(k in t for k in cfg.LIGHT_OFF_KEYWORDS):
         return "off"
-    if any(k in t for k in STATUS_KEYWORDS):
+    if any(k in t for k in cfg.LIGHT_STATUS_KEYWORDS):
         return "status"
     return None
-# ── Helpers ───────────────────────────────────────────────────────
+
+
 def _get_vietnam_time() -> str:
-    tz  = pytz.timezone("Asia/Ho_Chi_Minh")
-    now = datetime.now(tz)
+    now = datetime.now(pytz.timezone(cfg.TIMEZONE))
     return now.strftime("Hiện tại là %H:%M ngày %d/%m/%Y giờ Việt Nam")
 
+
 def _need_time(text: str) -> bool:
-    return any(k in text.lower() for k in
-               ["mấy giờ", "bây giờ", "giờ", "what time", "current time"])
+    return any(k in text.lower() for k in cfg.TIME_KEYWORDS)
+
 
 def _need_search(text: str) -> bool:
-    keywords = [
-        "thời tiết", "nhiệt độ", "mưa", "nắng", "giá vàng",
-        "tỷ giá", "chứng khoán", "tin tức", "mới nhất", "hôm nay",
-        "kết quả", "tỉ số", "bóng đá",
-        "weather", "temperature", "news", "latest", "today",
-        "stock", "exchange rate",
-    ]
-    return any(k in text.lower() for k in keywords)
+    return any(k in text.lower() for k in cfg.SEARCH_KEYWORDS)
 
 
 # ── System prompts ────────────────────────────────────────────────
@@ -119,6 +102,7 @@ def _system_direct(lang: str) -> str:
         "Không được cắt ngang câu."
     )
 
+
 def _system_rag(lang: str) -> str:
     if lang == "en":
         return (
@@ -135,10 +119,11 @@ def _system_rag(lang: str) -> str:
         "Không được cắt ngang câu."
     )
 
+
 def _system_conversation_en(topic: str | None) -> str:
     topic_line = f"The conversation topic is: **{topic}**." if topic else ""
     return (
-        f"You are a friendly English conversation partner helping a Vietnamese learner practice speaking. "
+        "You are a friendly English conversation partner helping a Vietnamese learner practice speaking. "
         f"{topic_line}\n"
         "Rules:\n"
         "- Reply in English only, natural and encouraging.\n"
@@ -151,16 +136,17 @@ def _system_conversation_en(topic: str | None) -> str:
     )
 
 
-# ── RAG: tìm context từ ChromaDB ─────────────────────────────────
+# ── RAG ───────────────────────────────────────────────────────────
 def _retrieve_context(question: str) -> str | None:
     try:
         db       = _get_db()
-        results  = db.similarity_search_with_relevance_scores(question, k=TOP_K)
-        relevant = [(doc, score) for doc, score in results if score >= SIMILARITY_THRESHOLD]
+        results  = db.similarity_search_with_relevance_scores(question, k=cfg.RAG_TOP_K)
+        relevant = [(d, s) for d, s in results if s >= cfg.RAG_SIMILARITY_THRESHOLD]
 
         if not relevant:
             best = results[0][1] if results else 0
-            print(f"[RAG] Không có context liên quan (best={best:.3f} < {SIMILARITY_THRESHOLD})")
+            print(f"[RAG] Không có context liên quan "
+                  f"(best={best:.3f} < {cfg.RAG_SIMILARITY_THRESHOLD})")
             return None
 
         print(f"[RAG] Tìm thấy {len(relevant)} đoạn liên quan:")
@@ -170,7 +156,6 @@ def _retrieve_context(question: str) -> str | None:
             page = doc.metadata.get("page", "?")
             print(f"  [{i}] score={score:.3f} | {src} | trang {page}")
             parts.append(f"[Đoạn {i} | {src} | trang {page}]\n{doc.page_content}")
-
         return "\n\n".join(parts)
 
     except Exception as e:
@@ -179,115 +164,117 @@ def _retrieve_context(question: str) -> str | None:
 
 
 # ════════════════════════════════════════════════════════════════════
-# GEMINI
+# GEMINI (online) — lỗi thì RAISE để tầng trên chuyển sang Ollama
 # ════════════════════════════════════════════════════════════════════
-def _gemini_call(system_prompt: str, contents: str,
+def _gemini_call(system_prompt: str, contents: str, model: str,
                  use_search: bool = False, max_tokens: int = 150) -> str:
     client      = _get_gemini_client()
     extra_tools = [types.Tool(google_search=types.GoogleSearch())] if use_search else None
-    try:
-        resp = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=contents,
-            config=types.GenerateContentConfig(
-                system_instruction=system_prompt,
-                tools=extra_tools,
-                temperature=0.7,
-                max_output_tokens=max_tokens,
-            ),
-        )
-        result = resp.text.strip()
-        print(f"[Gemini] OK: '{result[:80]}'")
-        return result
-    except Exception as e:
-        print(f"[Gemini] Error: {e}")
-        return "Sorry, I cannot respond right now."
-
-
-def _gemini_direct(text: str, lang: str = "vi") -> str:
-    time_context = f"{_get_vietnam_time()}\n\n" if _need_time(text) else ""
-    return _gemini_call(
-        _system_direct(lang),
-        f"{time_context}{text}",
-        use_search=_need_search(text),
-        max_tokens=150,
+    resp = client.models.generate_content(
+        model=model,
+        contents=contents,
+        config=types.GenerateContentConfig(
+            system_instruction=system_prompt,
+            tools=extra_tools,
+            temperature=cfg.GEMINI_TEMPERATURE,
+            max_output_tokens=max_tokens,
+            thinking_config=types.ThinkingConfig(thinking_budget=0),  # bỏ nếu model báo lỗi
+        ),
     )
+    result = (resp.text or "").strip()
+    if not result:
+        raise RuntimeError("Gemini trả về rỗng")
+    print(f"[Gemini:{model}] OK: '{result[:80]}'")
+    return result
 
-def _gemini_rag(text: str, context: str, lang: str = "vi") -> str:
+
+def _gemini_direct(text: str, lang: str = "vi", *, model: str) -> str:
+    time_context = f"{_get_vietnam_time()}\n\n" if _need_time(text) else ""
+    return _gemini_call(_system_direct(lang), f"{time_context}{text}", model,
+                        use_search=_need_search(text),
+                        max_tokens=cfg.GEMINI_MAX_TOKENS_DIRECT)
+
+
+def _gemini_rag(text: str, context: str, lang: str = "vi", *, model: str) -> str:
     contents = f"<context>\n{context}\n</context>\n\nQuestion: {text}"
-    return _gemini_call(_system_rag(lang), contents, use_search=False, max_tokens=300)
+    return _gemini_call(_system_rag(lang), contents, model,
+                        use_search=False, max_tokens=cfg.GEMINI_MAX_TOKENS_RAG)
 
-def _gemini_conversation(system: str, history: list, new_text: str) -> str:
-    """Build conversation string từ history rồi gọi Gemini."""
+
+def _gemini_conversation(system: str, history: list, new_text: str, *, model: str) -> str:
     conv = ""
     for msg in history:
         role = "User" if msg["role"] == "user" else "Assistant"
         conv += f"{role}: {msg['content']}\n"
     conv += f"User: {new_text}"
-    return _gemini_call(system, conv, use_search=False, max_tokens=150)
+    return _gemini_call(system, conv, model, use_search=False,
+                        max_tokens=cfg.GEMINI_MAX_TOKENS_CONV)
 
 
 # ════════════════════════════════════════════════════════════════════
-# OLLAMA
+# OLLAMA (offline, dự phòng) — không time, không search
 # ════════════════════════════════════════════════════════════════════
-def _ollama_call(system_prompt: str, user_content: str) -> str:
-    try:
-        resp = requests.post(
-            OLLAMA_URL,
-            json={
-                "model": OLLAMA_MODEL,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user",   "content": user_content},
-                ],
-                "stream": False,
-                "options": OLLAMA_OPTIONS,
-            },
-            timeout=OLLAMA_TIMEOUT,
-        )
-        result = resp.json()["message"]["content"].strip()
-        print(f"[Ollama] OK: '{result[:80]}'")
-        return result
-    except requests.exceptions.Timeout:
-        print("[Ollama] Timeout!")
-        return "Xin lỗi, tôi không trả lời kịp lúc này."
-    except Exception as e:
-        print(f"[Ollama] Error: {e}")
-        return "Xin lỗi, tôi không trả lời kịp lúc này."
+def _ollama_post(messages: list, options: dict) -> str:
+    resp = requests.post(
+        cfg.OLLAMA_URL,
+        json={
+            "model": cfg.OLLAMA_MODEL,
+            "messages": messages,
+            "stream": False,
+            "options": options,
+        },
+        timeout=cfg.OLLAMA_TIMEOUT,
+    )
+    resp.raise_for_status()
+    return resp.json()["message"]["content"].strip()
+
 
 def _ollama_direct(text: str, lang: str = "vi") -> str:
-    time_context = f"{_get_vietnam_time()}\n\n" if _need_time(text) else ""
-    return _ollama_call(_system_direct(lang), f"{time_context}{text}")
+    try:
+        result = _ollama_post(
+            [{"role": "system", "content": _system_direct(lang)},
+             {"role": "user",   "content": text}],
+            cfg.OLLAMA_OPTIONS,
+        )
+        print(f"[Ollama] OK: '{result[:80]}'")
+        return result
+    except Exception as e:
+        print(f"[Ollama] Error: {e!r}")
+        return cfg.OLLAMA_ERROR[_lk(lang)]
 
-def _ollama_rag(text: str, context: str, lang: str = "vi") -> str:
-    user_content = f"<context>\n{context}\n</context>\n\nQuestion: {text}"
-    return _ollama_call(_system_rag(lang), user_content)
 
 def _ollama_conversation(system: str, history: list, new_text: str) -> str:
-    """Gửi full history + message mới cho Ollama."""
-    messages = [{"role": "system", "content": system}]
-    messages += history
-    messages.append({"role": "user", "content": new_text})
+    messages = [{"role": "system", "content": system}, *history,
+                {"role": "user", "content": new_text}]
     try:
-        resp = requests.post(
-            OLLAMA_URL,
-            json={
-                "model": OLLAMA_MODEL,
-                "messages": messages,
-                "stream": False,
-                "options": {**OLLAMA_OPTIONS, "num_predict": 100, "num_ctx": 2048},
-            },
-            timeout=OLLAMA_TIMEOUT,
-        )
-        result = resp.json()["message"]["content"].strip()
+        result = _ollama_post(messages, {**cfg.OLLAMA_OPTIONS, **cfg.OLLAMA_CONV_OPTIONS})
         print(f"[Ollama] Conv EN: '{result[:80]}'")
         return result
-    except requests.exceptions.Timeout:
-        print("[Ollama] Conversation timeout!")
-        return "Sorry, I could not respond in time. Could you repeat that?"
     except Exception as e:
-        print(f"[Ollama] Conversation error: {e}")
-        return "Sorry, something went wrong. Please try again."
+        print(f"[Ollama] Conversation error: {e!r}")
+        return cfg.OLLAMA_ERROR["en"]
+
+
+# ════════════════════════════════════════════════════════════════════
+# ROUTER: Gemini → (lỗi) → Ollama
+# ════════════════════════════════════════════════════════════════════
+def _gemini_available() -> bool:
+    return cfg.LLM_BACKEND == "gemini" and any(
+        time.monotonic() >= _model_down_until.get(m, 0.0) for m in cfg.GEMINI_MODELS
+    )
+
+
+def _try_gemini(fn, *args):
+    """Thử lần lượt từng model; lỗi thì khóa model đó rồi thử model kế. Hết model → None."""
+    for model in cfg.GEMINI_MODELS:
+        if time.monotonic() < _model_down_until.get(model, 0.0):
+            continue
+        try:
+            return fn(*args, model=model)
+        except Exception as e:
+            _model_down_until[model] = time.monotonic() + cfg.GEMINI_COOLDOWN_S
+            print(f"[LLM] {model} lỗi, khóa {cfg.GEMINI_COOLDOWN_S}s: {e!r}")
+    return None
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -295,49 +282,46 @@ def _ollama_conversation(system: str, history: list, new_text: str) -> str:
 # ════════════════════════════════════════════════════════════════════
 def ask_llm(text: str, lang: str = "vi",
             history: list = None, topic: str = None) -> str:
-    """
-    Điểm vào duy nhất.
-
-    Args:
-        text:    Câu user nói (đã qua STT)
-        lang:    "vi" hoặc "en" — từ Whisper detect
-        history: List {"role": "user/assistant", "content": "..."}
-                 Chỉ có giá trị khi conversation_en mode
-        topic:   Chủ đề conversation (nếu có), VD: "giao thông"
-
-    Returns:
-        str: Câu trả lời của LLM
-    """
     print(f"[LLM] ask_llm called | text='{text}' | lang={lang}")
 
-    # ── Light control ─────────────────────────────────────────────
+    # ── Light control (không cần LLM) ─────────────────────────────
     light = _detect_light_intent(text)
     print(f"[LLM] light_intent={light}")
 
     if light == "on":
         turn_on()
-        return "Đã bật đèn rồi nhé!" if lang != "en" else "Light is on!"
-
+        return reply_on(lang)
     if light == "off":
         turn_off()
-        return "Đã tắt đèn rồi nhé!" if lang != "en" else "Light is off!"
-
+        return reply_off(lang)
     if light == "status":
         return get_status(lang)
+
     # ── Conversation EN mode ──────────────────────────────────────
     if lang == "en" and history is not None:
         print(f"[LLM] Conversation EN | topic={topic} | history={len(history)} msgs")
         system = _system_conversation_en(topic)
 
-        if LLM_BACKEND == "ollama":
-            return _ollama_conversation(system, history, text)
-        else:
-            return _gemini_conversation(system, history, text)
+        if _gemini_available():
+            result = _try_gemini(_gemini_conversation, system, history, text)
+            if result:
+                return result
+            if not cfg.LLM_FALLBACK_OLLAMA:
+                return cfg.OLLAMA_ERROR["en"]
+        return _ollama_conversation(system, history, text)
 
-    # ── Normal /─────────────────────────────────────────
-    if LLM_BACKEND == "ollama":
-        print(f"[LLM] Direct Ollama | lang={lang}")
-        return _ollama_direct(text, lang)
-    else:
+    # ── Direct mode ───────────────────────────────────────────────
+    if _gemini_available():
         print(f"[LLM] Direct Gemini | lang={lang}")
-        return _gemini_direct(text, lang)
+        result = _try_gemini(_gemini_direct, text, lang)
+        if result:
+            return result
+        if not cfg.LLM_FALLBACK_OLLAMA:
+            return cfg.OLLAMA_ERROR[_lk(lang)]
+
+    # Tới đây là đang offline (Ollama): câu cần internet thì báo thẳng
+    if _need_time(text) is False and _need_search(text):
+        return cfg.OFFLINE_NEEDS_INTERNET[_lk(lang)]
+
+    print(f"[LLM] Direct Ollama (offline) | lang={lang}")
+    return _ollama_direct(text, lang)

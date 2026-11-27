@@ -1,65 +1,46 @@
 # app/services/firebase_service.py
+from datetime import datetime
+
 import firebase_admin
 from firebase_admin import credentials, db
-from datetime import datetime
-import os
 
-# ── Config ────────────────────────────────────────────────────────
-SERVICE_ACCOUNT_PATH = "serviceAccountKey.json"  # để ở root project
-DATABASE_URL         = "https://iot-40330-default-rtdb.firebaseio.com"
-  # đổi URL của bạn
+from app.core import config as cfg
 
-# ── Init ──────────────────────────────────────────────────────────
 _initialized = False
+
 
 def _init():
     global _initialized
     if not _initialized:
         print("[Firebase] INIT START")
-        cred = credentials.Certificate(SERVICE_ACCOUNT_PATH)
-        firebase_admin.initialize_app(cred, {
-            "databaseURL": DATABASE_URL
-        })
+        cred = credentials.Certificate(cfg.FIREBASE_SERVICE_ACCOUNT)
+        firebase_admin.initialize_app(cred, {"databaseURL": cfg.FIREBASE_DATABASE_URL})
         _initialized = True
         print("[Firebase] Initialized")
 
-# ── Helpers ───────────────────────────────────────────────────────
+
 def _device_ref(name: str):
     _init()
-    return db.reference(f"/devices/{name}")
+    return db.reference(f"{cfg.FIREBASE_DEVICES_PATH}/{name}")
+
 
 def _now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-# ── Public API ────────────────────────────────────────────────────
+
 def set_device_state(name: str, state: str) -> None:
     """Cập nhật state + ghi log."""
     ref = _device_ref(name)
-
-    # Cập nhật state hiện tại
-    ref.update({
-        "state":      state,
-        "updated_at": _now()
-    })
-
-    # Ghi log
-    ref.child("logs").push({
-        "state":      state,
-        "created_at": _now()
-    })
-
+    ref.update({"state": state, "updated_at": _now()})
+    ref.child("logs").push({"state": state, "created_at": _now()})
     print(f"[Firebase] {name} → {state}")
 
+
 def get_device_state(name: str) -> str | None:
-    """Lấy state hiện tại."""
-    ref = _device_ref(name)
-    data = ref.child("state").get()
-    return data
+    return _device_ref(name).child("state").get()
+
 
 def get_device_logs(name: str, limit: int = 5) -> list:
-    """Lấy lịch sử gần nhất."""
-    ref = _device_ref(name)
-    logs = ref.child("logs").order_by_child("created_at").limit_to_last(limit).get()
-    if not logs:
-        return []
-    return list(logs.values())
+    logs = (_device_ref(name).child("logs")
+            .order_by_child("created_at").limit_to_last(limit).get())
+    return list(logs.values()) if logs else []
