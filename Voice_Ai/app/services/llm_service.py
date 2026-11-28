@@ -22,7 +22,7 @@ from app.core import config as cfg
 from app.services.light_service import (
     turn_on, turn_off, get_status, reply_on, reply_off,
 )
-
+from app.services import music_service
 # ── Singletons / state ────────────────────────────────────────────
 _gemini_client    = None
 _embedder         = None
@@ -309,6 +309,11 @@ def ask_llm(text: str, lang: str = "vi",
             if not cfg.LLM_FALLBACK_OLLAMA:
                 return cfg.OLLAMA_ERROR["en"]
         return _ollama_conversation(system, history, text)
+
+    # ── Music (không cần LLM) ─────────────────────────────────────
+    music_reply = music_service.try_handle(text, lang)
+    if music_reply:
+        return music_reply
 
     # ── Direct mode ───────────────────────────────────────────────
     if _gemini_available():

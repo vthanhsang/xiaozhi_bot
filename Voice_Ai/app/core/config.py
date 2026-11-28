@@ -29,7 +29,7 @@ LLM_FALLBACK_OLLAMA = True
 GEMINI_API_KEY    = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODELS = [
     m.strip() for m in os.getenv(
-        "GEMINI_MODELS", "gemini-2.5-flash-lite,gemini-3.1-flash-lite"
+        "GEMINI_MODELS", "gemini-3.5-flash-lite,gemini-3.1-flash-lite"
     ).split(",") if m.strip()
 ]
 GEMINI_TIMEOUT_S   = 10

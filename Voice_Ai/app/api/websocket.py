@@ -8,10 +8,10 @@ import time
 import numpy as np
 from fastapi import APIRouter, WebSocket
 
+from app.services import music_service
 from app.services.whisper_service import transcribe
 from app.services.llm_service import ask_llm
 from app.services.tts_service import text_to_speech_stream
-
 
 
 router = APIRouter()
@@ -32,7 +32,6 @@ MAX_GAIN     = 15.0   # trần ~23 dB, tránh phóng đại nhiễu của câu g
 
 # Dùng threading.Lock vì transcribe chạy trong thread (không phụ thuộc event loop).
 _stt_lock = threading.Lock()
-
 
 def _transcribe_locked(audio_float, force):
     with _stt_lock:
@@ -159,6 +158,7 @@ async def _process_utterance(ws, lock, pcm_int16, session: dict) -> None:
     text, lang = await asyncio.to_thread(_transcribe_locked, audio_float, force)
     print(f"[WS] STT {time.perf_counter() - t0:.2f}s: '{text}' | lang={lang}")
 
+
     if not text or not text.strip():
         return
 
@@ -250,6 +250,9 @@ async def _process_utterance_safe(ws, lock, pcm_int16, session: dict) -> None:
 @router.websocket("/ws/audio")
 async def websocket_endpoint(ws: WebSocket):
     await ws.accept()
+
+    music_service.bind(ws, asyncio.get_running_loop())
+    
     lock    = asyncio.Lock()
     session = {"mode": "normal", "topic": None, "history": []}
     print("[WS] Client connected")
@@ -315,4 +318,5 @@ async def websocket_endpoint(ws: WebSocket):
         if recv_task and not recv_task.done():
             recv_task.cancel()
         worker_task.cancel()
+        music_service.unbind()
         print("[WS] Session ended")
