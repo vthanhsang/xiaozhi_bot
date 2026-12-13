@@ -11,7 +11,8 @@ from app.services.vehicle_intent import VehicleVoiceSession
 from app.services.door_intent import DoorVoiceSession
 from app.services import music_service
 from app.services.whisper_service import transcribe
-from app.services.llm_service import ask_llm
+from app.services.llm_service import ask_llm, classify_intent
+from app.services.intent_router import looks_like_command, to_command_text
 from app.services.tts_service import text_to_speech_stream
 
 router = APIRouter()
@@ -25,8 +26,9 @@ VAD_RMS_THRESHOLD = 0.002       # RMS cả câu: dưới ngưỡng này bỏ qua
 AUDIO_CHUNK_SIZE  = 4096
 CHUNK_DURATION_MS = (AUDIO_CHUNK_SIZE / BYTES_PER_SAMPLE / SAMPLE_RATE) * 1000
 MAX_PENDING_JOBS  = 4
+INTENT_TIMEOUT_S  = 4.0         # LLM phân loại quá lâu thì bỏ, đi tiếp xuống hội thoại
 TARGET_LEVEL = 0.9    # đỉnh mục tiêu
-MAX_GAIN     = 15.0   # trần ~23 dB,
+MAX_GAIN     = 15.0   # trần ~23 dB, tránh phóng đại nhiễu của câu gần như im lặng
 
 # ── VAD theo năng lượng từng frame (chốt câu dù client gửi liên tục) ──
 FRAME_SPEECH_RMS = 0.01   # frame có RMS >= ngưỡng này là có tiếng nói; chỉnh theo độ ồn của mic
@@ -105,6 +107,78 @@ async def _speak(ws, lock, text: str, lang: str) -> None:
         await _stream_pcm(ws, lock, pcm)
 
 
+async def _emit_nav(ws, lock, nav_result, lang: str) -> bool:
+    if not nav_result:
+        return False
+    print(f"[WS] → nav: {nav_result.messages}")
+    for m in nav_result.messages:
+        await _send_json(ws, lock, m)
+    if nav_result.reply:
+        await _speak(ws, lock, nav_result.reply, lang)
+    return True
+
+
+async def _try_music(ws, lock, text: str, lang: str) -> bool:
+    """Lệnh nhạc bằng luật. Trả '' = đã thực thi im lặng (không đọc TTS)."""
+    reply = await asyncio.to_thread(music_service.try_handle, text, lang)
+    if reply is None:
+        return False
+    print(f"[WS] → music: '{reply}'")
+    if reply:
+        await _speak(ws, lock, reply, lang)
+    return True
+
+
+async def _route_by_llm(ws, lock, text: str, lang: str, session: dict) -> bool:
+    """Tầng 2: luật không khớp → để Gemini phân loại. True nếu câu đã được xử lý như một lệnh."""
+    nav = session["nav"]
+
+    # Đang phát nhạc: mic hay thu lời bài hát, không gọi LLM phân loại (luật regex vẫn chạy ở tầng 1)
+    if music_service.is_playing():
+        return False
+    if not (looks_like_command(text) or nav.should_try_llm(text)):
+        return False
+
+    t0 = time.perf_counter()
+    try:
+        data = await asyncio.wait_for(
+            asyncio.to_thread(classify_intent, text), timeout=INTENT_TIMEOUT_S)
+    except Exception as e:
+        print(f"[WS] Intent LLM lỗi/timeout: {e!r}")
+        return False
+    print(f"[WS] Intent LLM {time.perf_counter() - t0:.2f}s → {data}")
+    if not data:
+        return False
+
+    send = lambda p: _send_json(ws, lock, p)
+
+    if data.get("intent") == "navigate":
+        # nav.handle_llm tự kiểm tra query; đưa nó kết quả đã phân loại thay vì gọi LLM lần nữa
+        result = await nav.handle_llm(
+            text, lang, lambda _prompt, _lang: json.dumps(data, ensure_ascii=False))
+        return await _emit_nav(ws, lock, result, lang)
+
+    cmd = to_command_text(data, lang)
+    if not cmd:
+        return False
+    domain, canon = cmd
+    print(f"[WS] Intent LLM → {domain}: '{canon}'")
+
+    if domain == "music":
+        reply = await asyncio.to_thread(music_service.try_handle, canon, lang)
+        if reply is None:
+            return False
+    else:
+        handler = session["vehicle"] if domain == "light" else session["door"]
+        reply = await handler.handle(canon, lang, send)
+        if not reply:
+            return False
+
+    if reply:
+        await _speak(ws, lock, reply, lang)
+    return True
+
+
 async def _process_utterance(ws, lock, pcm_int16, session: dict) -> None:
     """Không tự gửi end marker — _process_utterance_safe gửi đúng 1 lần."""
     duration_s = len(pcm_int16) / SAMPLE_RATE
@@ -146,40 +220,28 @@ async def _process_utterance(ws, lock, pcm_int16, session: dict) -> None:
     except Exception:
         pass
 
-    # ── Voice navigation ─────────────────────────────────────────
-    nav = session["nav"]
-    nav_result = nav.handle(text, lang=reply_lang)
-    if nav_result is None and nav.should_try_llm(text):
-        nav_result = await nav.handle_llm(text, reply_lang, ask_llm)
+    # ── Tầng 1: luật regex (offline, nhanh) ──────────────────────
+    send = lambda p: _send_json(ws, lock, p)
 
-    if nav_result:
-        print(f"[WS] → nav: {nav_result.messages}")
-        for m in nav_result.messages:
-            await _send_json(ws, lock, m)
-        if nav_result.reply:
-            await _speak(ws, lock, nav_result.reply, reply_lang)
+    if await _emit_nav(ws, lock, session["nav"].handle(text, lang=reply_lang), reply_lang):
         return
 
-    # ── Điều khiển cửa qua CAN ───────────────────────────────────
-    # Server → IVI (door_cmd) → controller; IVI trả door_ack.
-    d_reply = await session["door"].handle(
-        text, reply_lang, lambda p: _send_json(ws, lock, p))
-    if d_reply:
-        print(f"[WS] → door: {d_reply}")
-        await _speak(ws, lock, d_reply, reply_lang)
+    # Cửa / đèn: server → IVI (door_cmd / vehicle_cmd) → CAN; có ack mới báo đã làm
+    for key in ("door", "vehicle"):
+        v_reply = await session[key].handle(text, reply_lang, send)
+        if v_reply:
+            print(f"[WS] → {key}: {v_reply}")
+            await _speak(ws, lock, v_reply, reply_lang)
+            return
+
+    if await _try_music(ws, lock, text, reply_lang):
         return
 
-    # ── Điều khiển đèn qua CAN ───────────────────────────────────
-    # Server → IVI (vehicle_cmd) → VehicleController::setLed
-    # IVI trả vehicle_ack; có ack mới báo "đã bật/tắt".
-    v_reply = await session["vehicle"].handle(
-        text, reply_lang, lambda p: _send_json(ws, lock, p))
-    if v_reply:
-        print(f"[WS] → vehicle: {v_reply}")
-        await _speak(ws, lock, v_reply, reply_lang)
+    # ── Tầng 2: LLM phân loại (online, chỉ khi câu có vẻ là lệnh) ──
+    if await _route_by_llm(ws, lock, text, reply_lang, session):
         return
 
-    # ── LLM ──────────────────────────────────────────────────────
+    # ── Tầng 3: hội thoại ────────────────────────────────────────
     t1 = time.perf_counter()
     reply = await asyncio.to_thread(ask_llm, text, reply_lang)
     print(f"[WS] LLM {time.perf_counter() - t1:.2f}s")
