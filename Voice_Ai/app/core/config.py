@@ -20,6 +20,8 @@ TIMEZONE = "Asia/Ho_Chi_Minh"
 # ══════════════════════════════════════════════════════════════════
 #  LLM
 # ══════════════════════════════════════════════════════════════════
+
+ASSISTANT_NAME = "Sory"
 # "gemini": Gemini là chính, lỗi thì rơi sang Ollama (nếu bật fallback)
 # "ollama": ép chạy offline hoàn toàn (để test)
 LLM_BACKEND         = os.getenv("LLM_BACKEND", "gemini")
@@ -35,7 +37,6 @@ GEMINI_MODELS = [
 GEMINI_TIMEOUT_S   = 10
 GEMINI_TEMPERATURE = 0.7
 GEMINI_MAX_TOKENS_DIRECT = 150
-GEMINI_MAX_TOKENS_RAG    = 300
 GEMINI_MAX_TOKENS_CONV   = 150
 GEMINI_COOLDOWN_S = 60      # Gemini lỗi → dùng Ollama trong 60 s, khỏi chờ lỗi mỗi câu
 
@@ -81,30 +82,24 @@ LIGHT_UNKNOWN_TIME = {"vi": "chưa rõ", "en": "unknown"}
 
 LIGHT_MESSAGES = {
     "vi": {
-        "on":     "Đã bật đèn rồi nhé!",
-        "off":    "Đã tắt đèn rồi nhé!",
-        "status": "Đèn {state}. Lần cuối thay đổi lúc {time}.",
+        "on":        "Đã bật đèn rồi nhé!",
+        "off":       "Đã tắt đèn rồi nhé!",
+        "status":    "Đèn {state}.",
         "state_on":  "đang bật",
         "state_off": "đang tắt",
+        "fail":      "Không điều khiển được đèn, ECU đang mất kết nối.",
+        "unknown":   "Tôi chưa biết trạng thái đèn vì chưa kết nối được ECU.",
     },
     "en": {
-        "on":     "Light is on!",
-        "off":    "Light is off!",
-        "status": "The light is {state}. Last changed at {time}.",
+        "on":        "Light is on!",
+        "off":       "Light is off!",
+        "status":    "The light is {state}.",
         "state_on":  "on",
         "state_off": "off",
+        "fail":      "I couldn't control the light, the ECU is offline.",
+        "unknown":   "I don't know the light state, the ECU is not connected.",
     },
 }
-
-
-# ══════════════════════════════════════════════════════════════════
-#  RAG
-# ══════════════════════════════════════════════════════════════════
-CHROMA_PATH          = str(DATA_DIR / "chroma")
-EMBEDDING_MODEL      = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
-EMBEDDING_DEVICE     = "cpu"
-RAG_TOP_K            = 5
-RAG_SIMILARITY_THRESHOLD = 0.4
 
 # ══════════════════════════════════════════════════════════════════
 #  TTS
@@ -112,9 +107,9 @@ RAG_SIMILARITY_THRESHOLD = 0.4
 VOICE_VI = "vi-VN-HoaiMyNeural"
 VOICE_EN = "en-US-JennyNeural"
 
-TTS_EDGE_TIMEOUT_S  = 10
-TTS_EDGE_RETRIES    = 3
-TTS_EDGE_RETRY_DELAY_S = 0.15
+TTS_EDGE_TIMEOUT_S  = 6
+TTS_EDGE_RETRIES    = 1
+TTS_EDGE_RETRY_DELAY_S = 0.5
 TTS_EDGE_COOLDOWN_S = 60       # Edge fail hết retry → dùng gTTS trong 60 s
 TTS_GTTS_TIMEOUT_S  = 15
 TTS_MAX_PARALLEL    = 2        # tránh bị Edge throttle
@@ -142,13 +137,4 @@ VIETNAMESE_CHARS = frozenset(
     "àáâãèéêìíòóôõùúýăđơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ"
 )
 
-# ══════════════════════════════════════════════════════════════════
-#  Firebase
-# ══════════════════════════════════════════════════════════════════
-FIREBASE_SERVICE_ACCOUNT = os.getenv(
-    "FIREBASE_SERVICE_ACCOUNT", str(BASE_DIR / "serviceAccountKey.json")
-)
-FIREBASE_DATABASE_URL = os.getenv(
-    "FIREBASE_DATABASE_URL", "https://iot-40330-default-rtdb.firebaseio.com"
-)
-FIREBASE_DEVICES_PATH = "/devices"
+MUSIC_ONLY_WHILE_PLAYING = True

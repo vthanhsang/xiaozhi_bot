@@ -147,9 +147,14 @@ def _name(i: int) -> tuple[str, str]:
     tr = _state["tracks"][i]
     return tr.get("title", ""), tr.get("artist", "")
 
+SILENT_WHEN_PLAYING = True      # đang phát nhạc thì thực thi lệnh mà không đọc TTS
+
+
+def is_playing() -> bool:
+    return bool(_state["playing"])
+
 
 def try_handle(text: str, lang: str = "vi") -> str | None:
-    """Trả câu đọc lại nếu là lệnh nhạc, None nếu không phải."""
     cmd = parse(text)
     if not cmd:
         return None
@@ -159,6 +164,13 @@ def try_handle(text: str, lang: str = "vi") -> str | None:
 
     with _lock:
         n, idx = len(_state["tracks"]), _state["index"]
+        silent = bool(_state["playing"]) and SILENT_WHEN_PLAYING
+
+        def done(msg: str) -> str:
+            return "" if silent else msg
+
+        def send(payload: dict) -> bool:
+            return _send({**payload, "now": silent})   # now=True: Qt chạy ngay, không chờ TTS
 
         if act in ("play_track", "play_random"):
             if n == 0:
@@ -166,44 +178,44 @@ def try_handle(text: str, lang: str = "vi") -> str | None:
             if act == "play_track":
                 i = _find_track(cmd["query"])
                 if i < 0:
-                    return r["nf"].format(q=cmd["query"])
+                    return r["nf"].format(q=cmd["query"])      # lỗi vẫn báo bằng giọng
             else:
                 i = random.choice([k for k in range(n) if k != idx] or [0])
-            if not _send({"action": "play_track", "index": i}):
+            if not send({"action": "play_track", "index": i}):
                 return r["err"]
             _state["index"], _state["playing"] = i, True
             t, a = _name(i)
-            return r["playing"].format(t=t, by=r["by"].format(a=a) if a else "")
+            return done(r["playing"].format(t=t, by=r["by"].format(a=a) if a else ""))
 
         if act in ("next", "previous"):
-            if not _send({"action": act}):
+            if not send({"action": act}):
                 return r["err"]
             if n == 0:
-                return r["next0" if act == "next" else "prev0"]
+                return done(r["next0" if act == "next" else "prev0"])
             i = (idx + (1 if act == "next" else -1)) % n
             _state["index"], _state["playing"] = i, True
-            return r["next" if act == "next" else "prev"].format(t=_name(i)[0])
+            return done(r["next" if act == "next" else "prev"].format(t=_name(i)[0]))
 
         if act == "replay":
-            if not _send({"action": "replay"}):
+            if not send({"action": "replay"}):
                 return r["err"]
             _state["playing"] = True
-            return r["replay"].format(t=_name(idx)[0]) if 0 <= idx < n else r["replay0"]
+            return done(r["replay"].format(t=_name(idx)[0]) if 0 <= idx < n else r["replay0"])
 
         if act == "play":
-            if not _send({"action": "play"}):
+            if not send({"action": "play"}):
                 return r["err"]
             _state["playing"] = True
-            return r["playing"].format(t=_name(idx)[0], by="") if 0 <= idx < n else r["play"]
+            return done(r["playing"].format(t=_name(idx)[0], by="") if 0 <= idx < n else r["play"])
 
         if act == "pause":
-            if not _send({"action": "pause"}):
+            if not send({"action": "pause"}):
                 return r["err"]
             _state["playing"] = False
-            return r["pause"]
+            return done(r["pause"])
 
         if act == "volume":
-            return r["vol"] if _send(cmd) else r["err"]
+            return done(r["vol"]) if send(cmd) else r["err"]
     return None
 
 @router.post("/music/state")

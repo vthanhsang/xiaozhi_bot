@@ -1,33 +1,43 @@
 import asyncio
 import json
-import re
 import threading
-import unicodedata
 import time
+from collections import deque
 
 import numpy as np
 from fastapi import APIRouter, WebSocket
-
+from app.services.nav_intent import NavVoiceSession
+from app.services.vehicle_intent import VehicleVoiceSession
+from app.services.door_intent import DoorVoiceSession
 from app.services import music_service
 from app.services.whisper_service import transcribe
 from app.services.llm_service import ask_llm
 from app.services.tts_service import text_to_speech_stream
 
-
 router = APIRouter()
 
 SAMPLE_RATE       = 16000
 BYTES_PER_SAMPLE  = 2
-SILENCE_TIMEOUT_S = 0.8
+SILENCE_TIMEOUT_S = 0.8         # dự phòng: không có frame nào đến trong 0.8s thì chốt câu
 MIN_AUDIO_S       = 0.3
 MAX_UTTERANCE_S   = 20
-VAD_RMS_THRESHOLD = 0.002
+VAD_RMS_THRESHOLD = 0.002       # RMS cả câu: dưới ngưỡng này bỏ qua
 AUDIO_CHUNK_SIZE  = 4096
 CHUNK_DURATION_MS = (AUDIO_CHUNK_SIZE / BYTES_PER_SAMPLE / SAMPLE_RATE) * 1000
 MAX_PENDING_JOBS  = 4
-HISTORY_LIMIT     = 20      # ~10 lượt hội thoại
 TARGET_LEVEL = 0.9    # đỉnh mục tiêu
-MAX_GAIN     = 15.0   # trần ~23 dB, tránh phóng đại nhiễu của câu gần như im lặng
+MAX_GAIN     = 15.0   # trần ~23 dB,
+
+# ── VAD theo năng lượng từng frame (chốt câu dù client gửi liên tục) ──
+FRAME_SPEECH_RMS = 0.01   # frame có RMS >= ngưỡng này là có tiếng nói; chỉnh theo độ ồn của mic
+END_SILENCE_S    = 0.8    # im lặng liên tục bấy lâu sau khi nói → chốt câu
+PREROLL_FRAMES   = 3      # giữ vài frame trước lúc bắt đầu nói để không mất âm đầu
+
+# Whisper hay "nghe" ra các từ này từ tiếng ồn/im lặng
+HALLUCINATIONS = {
+    "you", "thank you", "thanks", "bye", "thanks for watching",
+    "thank you for watching", "okay", "ok", "yeah", "uh", "um", "hmm",
+}
 
 
 # Dùng threading.Lock vì transcribe chạy trong thread (không phụ thuộc event loop).
@@ -37,12 +47,6 @@ def _transcribe_locked(audio_float, force):
     with _stt_lock:
         return transcribe(audio_float, force)
 
-
-# ── Intent detection ──────────────────────────────────────────────
-def _strip_accents(s: str) -> str:
-    s = s.replace("đ", "d").replace("Đ", "D")
-    return "".join(c for c in unicodedata.normalize("NFD", s)
-                   if unicodedata.category(c) != "Mn")
 
 def _normalize(audio_float):
     if audio_float.size == 0:
@@ -55,42 +59,6 @@ def _normalize(audio_float):
     if gain <= 1.0:
         return audio_float
     return np.clip(audio_float * gain, -1.0, 1.0)
-
-# So khớp trên chuỗi đã bỏ dấu + lowercase → Whisper sai dấu vẫn nhận được
-EN_CONV_PATTERNS = [re.compile(p) for p in (
-    r"\b(noi chuyen|tro chuyen|luyen noi|luyen|hoi thoai)\b.*\btieng\s*anh\b",
-    r"\b(bang|ban)\s+tieng\s*anh\b",
-    r"\btieng\s*anh\s+ve\b",
-    r"\b(speak|practice|chat|talk|conversation)\b.*\benglish\b",
-    r"\blet'?s talk in english\b",
-)]
-
-STOP_PATTERNS = [re.compile(p) for p in (
-    r"\b(stop|exit|bye|goodbye|that'?s all|end (the )?conversation)\b",
-    r"\b(dung lai|tam biet|ket thuc|thoi roi)\b",
-)]
-STOP_MAX_WORDS = 4   # chỉ coi là lệnh dừng nếu câu ngắn ("bus stop ahead" thì không)
-
-TOPIC_RE = re.compile(r"(?:về chủ đề|chủ đề|về|about|on the topic of)\s+(.+)")
-
-
-def _detect_intent(text: str, mode: str) -> dict:
-    t     = text.lower().strip()
-    plain = _strip_accents(t)
-
-    # Stop chỉ có nghĩa khi đang trong conversation, và phải là câu ngắn
-    if mode != "normal" and len(plain.split()) <= STOP_MAX_WORDS:
-        if any(p.search(plain) for p in STOP_PATTERNS):
-            return {"intent": "stop"}
-
-    if any(p.search(plain) for p in EN_CONV_PATTERNS):
-        topic = None
-        m = TOPIC_RE.search(t)
-        if m:
-            topic = m.group(1).strip().rstrip(".,!?")
-        return {"intent": "start_conversation_en", "topic": topic}
-
-    return {"intent": "normal"}
 
 
 # ── Helpers ───────────────────────────────────────────────────────
@@ -115,14 +83,6 @@ async def _send_json(ws, lock, payload: dict):
         await ws.send_text(json.dumps(payload, ensure_ascii=False))
 
 
-async def _send_mode_change(ws, lock, mode: str):
-    """Thông báo client biết mode hiện tại (hiển thị LCD / UI)."""
-    try:
-        await _send_json(ws, lock, {"type": "mode_change", "mode": mode})
-    except Exception:
-        pass
-
-
 async def _stream_pcm(ws, lock, pcm_bytes: bytes) -> None:
     chunks_sent = 0
     for i in range(0, len(pcm_bytes), AUDIO_CHUNK_SIZE):
@@ -137,7 +97,11 @@ async def _stream_pcm(ws, lock, pcm_bytes: bytes) -> None:
 async def _speak(ws, lock, text: str, lang: str) -> None:
     """Gửi tts_text, rồi stream PCM theo từng câu. KHÔNG gửi end marker."""
     await _send_json(ws, lock, {"type": "tts_text", "data": text})
+    t0, first = time.perf_counter(), True
     async for pcm in text_to_speech_stream(text, lang):
+        if first:
+            print(f"[WS] TTS first audio sau {time.perf_counter() - t0:.2f}s")
+            first = False
         await _stream_pcm(ws, lock, pcm)
 
 
@@ -152,15 +116,29 @@ async def _process_utterance(ws, lock, pcm_int16, session: dict) -> None:
         return
 
     # ── STT ──────────────────────────────────────────────────────
-    audio_float = _normalize(_to_float(pcm_int16))
-    force = (session["mode"] == "conversation_en")   # ép tiếng Anh khi đang luyện
+    audio_float = _to_float(pcm_int16)
     t0 = time.perf_counter()
-    text, lang = await asyncio.to_thread(_transcribe_locked, audio_float, force)
+    text, lang = await asyncio.to_thread(_transcribe_locked, audio_float, False)
     print(f"[WS] STT {time.perf_counter() - t0:.2f}s: '{text}' | lang={lang}")
 
+    # ── STT debug ─────────────────────────────────────────────────
+    # audio_float = _normalize(_to_float(pcm_int16))
+    # dbg = _debug_save(pcm_int16, audio_float)
+    # t0 = time.perf_counter()
+    # text, lang = await asyncio.to_thread(_transcribe_locked, audio_float, False)
+    # print(f"[WS] STT {time.perf_counter() - t0:.2f}s: '{text}' | lang={lang}")
+    # _debug_log(dbg, text, lang)
 
     if not text or not text.strip():
         return
+
+    # Whisper nghe nhầm tiếng ồn/im lặng thành "You", "Thank you"... → bỏ
+    if text.strip(" .!?,…").lower() in HALLUCINATIONS:
+        print(f"[WS] Skip hallucination: '{text}'")
+        return
+
+    # Nghe tiếng nào thì trả lời tiếng đó (en → English, còn lại → Việt)
+    reply_lang = "en" if lang == "en" else "vi"
 
     # Cho UI hiện câu người dùng nói
     try:
@@ -168,70 +146,49 @@ async def _process_utterance(ws, lock, pcm_int16, session: dict) -> None:
     except Exception:
         pass
 
-    # ── Intent ───────────────────────────────────────────────────
-    intent_result = _detect_intent(text, session["mode"])
-    intent        = intent_result["intent"]
+    # ── Voice navigation ─────────────────────────────────────────
+    nav = session["nav"]
+    nav_result = nav.handle(text, lang=reply_lang)
+    if nav_result is None and nav.should_try_llm(text):
+        nav_result = await nav.handle_llm(text, reply_lang, ask_llm)
 
-    if intent == "start_conversation_en":
-        topic = intent_result.get("topic")
-        session["mode"]  = "conversation_en"
-        session["topic"] = topic
-
-        topic_str = topic if topic else "general conversation"
-        session["history"] = [{
-            "role": "assistant",
-            "content": (
-                f"Great! Let's practice English together. "
-                f"Our topic today is: {topic_str}. "
-                f"I'll help correct any mistakes you make. Let's begin!"
-            ),
-        }]
-
-        confirm_vi = (f"Được rồi, bắt đầu trò chuyện tiếng Anh về chủ đề '{topic}' nhé!"
-                      if topic else "Được rồi, bắt đầu trò chuyện tiếng Anh nhé!")
-        print(f"[WS] → conversation_en mode | topic={topic}")
-
-        await _send_mode_change(ws, lock, "conversation_en")
-        await _speak(ws, lock, confirm_vi, "vi")
+    if nav_result:
+        print(f"[WS] → nav: {nav_result.messages}")
+        for m in nav_result.messages:
+            await _send_json(ws, lock, m)
+        if nav_result.reply:
+            await _speak(ws, lock, nav_result.reply, reply_lang)
         return
 
-    if intent == "stop":
-        session["mode"]    = "normal"
-        session["topic"]   = None
-        session["history"] = []
-        print("[WS] → normal mode")
-
-        await _send_mode_change(ws, lock, "normal")
-        await _speak(ws, lock, "Okay, đã dừng. Gọi tôi khi cần nhé!", "vi")
+    # ── Điều khiển cửa qua CAN ───────────────────────────────────
+    # Server → IVI (door_cmd) → controller; IVI trả door_ack.
+    d_reply = await session["door"].handle(
+        text, reply_lang, lambda p: _send_json(ws, lock, p))
+    if d_reply:
+        print(f"[WS] → door: {d_reply}")
+        await _speak(ws, lock, d_reply, reply_lang)
         return
 
-    # ── Trả lời theo mode ────────────────────────────────────────
-    mode = session["mode"]
+    # ── Điều khiển đèn qua CAN ───────────────────────────────────
+    # Server → IVI (vehicle_cmd) → VehicleController::setLed
+    # IVI trả vehicle_ack; có ack mới báo "đã bật/tắt".
+    v_reply = await session["vehicle"].handle(
+        text, reply_lang, lambda p: _send_json(ws, lock, p))
+    if v_reply:
+        print(f"[WS] → vehicle: {v_reply}")
+        await _speak(ws, lock, v_reply, reply_lang)
+        return
+
+    # ── LLM ──────────────────────────────────────────────────────
     t1 = time.perf_counter()
-
-    if mode == "conversation_en":
-        reply = await asyncio.to_thread(
-            ask_llm, text, "en",
-            history=session["history"],
-            topic=session["topic"],
-        )
-        if reply and reply.strip():
-            session["history"].append({"role": "user",      "content": text})
-            session["history"].append({"role": "assistant", "content": reply})
-            if len(session["history"]) > HISTORY_LIMIT:
-                session["history"] = session["history"][-HISTORY_LIMIT:]
-        reply_lang = "en"
-    else:
-        reply = await asyncio.to_thread(ask_llm, text, lang)
-        reply_lang = lang
-
+    reply = await asyncio.to_thread(ask_llm, text, reply_lang)
     print(f"[WS] LLM {time.perf_counter() - t1:.2f}s")
 
     if not reply or not reply.strip():
         print("[WS] Empty reply from LLM")
         return
 
-    print(f"[WS] Reply ({mode}): '{reply}'")
+    print(f"[WS] Reply ({reply_lang}): '{reply}'")
     await _speak(ws, lock, reply, reply_lang)
 
 
@@ -250,26 +207,68 @@ async def _process_utterance_safe(ws, lock, pcm_int16, session: dict) -> None:
 @router.websocket("/ws/audio")
 async def websocket_endpoint(ws: WebSocket):
     await ws.accept()
-
+    nav     = NavVoiceSession()
+    vehicle = VehicleVoiceSession()
+    door    = DoorVoiceSession()
     music_service.bind(ws, asyncio.get_running_loop())
-    
+
     lock    = asyncio.Lock()
-    session = {"mode": "normal", "topic": None, "history": []}
+    session = {"nav": nav, "vehicle": vehicle, "door": door}
     print("[WS] Client connected")
 
     jobs: asyncio.Queue = asyncio.Queue(maxsize=MAX_PENDING_JOBS)
     frames: list = []
-    total_samples = 0
-    max_samples   = MAX_UTTERANCE_S * SAMPLE_RATE
+    total_samples   = 0
+    max_samples     = MAX_UTTERANCE_S * SAMPLE_RATE
+    speech_started  = False
+    silence_samples = 0
+    preroll: deque  = deque(maxlen=PREROLL_FRAMES)
 
     async def worker():
         # Xử lý tuần tự từng câu, vòng nhận không bị chặn
+        # (cũng là lý do vehicle ack vẫn nhận được trong lúc worker đang chờ)
         while True:
-            pcm = await jobs.get()
-            await _process_utterance_safe(ws, lock, pcm, session)
+            job = await jobs.get()
+            if isinstance(job, tuple):                  # ("speak", text, lang)
+                _, text, speak_lang = job
+                try:
+                    await _speak(ws, lock, text, speak_lang)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    print(f"[WS] Speak error: {e!r}")
+                await _send_end(ws, lock)               # mỗi lượt đọc = đúng 1 end marker
+            else:
+                await _process_utterance_safe(ws, lock, job, session)
+
+    def on_client_json(raw: str):
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            return
+        t = obj.get("type")
+
+        # IVI báo trạng thái đèn/CAN và ack của lệnh điều khiển
+        if t in ("vehicle_state", "vehicle_ack"):
+            vehicle.on_client_msg(obj)
+            return
+
+        if t in ("door_state", "door_ack"):
+            door.on_client_msg(obj)
+            return
+
+        if t == "nav_report":
+            text = nav.report_text(obj)
+            if text:
+                try:
+                    jobs.put_nowait(("speak", text, nav.lang))
+                except asyncio.QueueFull:
+                    print("[WS] Busy, drop nav report")
 
     def flush():
-        nonlocal frames, total_samples
+        nonlocal frames, total_samples, speech_started, silence_samples
+        speech_started, silence_samples = False, 0
+        preroll.clear()
         if not frames:
             return
         pcm = np.concatenate(frames, axis=0)
@@ -284,7 +283,7 @@ async def websocket_endpoint(ws: WebSocket):
 
     try:
         while True:
-            # Có frame đang chờ → 0.8 s không có frame mới thì chốt câu.
+            # Có frame đang chờ → 0.8 s không có frame mới thì chốt câu (dự phòng).
             # Giữ recv_task xuyên suốt các vòng (asyncio.wait không huỷ khi timeout)
             # nên không bao giờ mất frame.
             timeout = SILENCE_TIMEOUT_S if frames else None
@@ -302,13 +301,40 @@ async def websocket_endpoint(ws: WebSocket):
                 print("[WS] Disconnected")
                 break
 
+            text_msg = msg.get("text")
+            if text_msg:
+                on_client_json(text_msg)
+                continue
+
             data = msg.get("bytes")
             if not data or len(data) % 2 != 0:   # bỏ text frame / frame lẻ / rỗng
                 continue
 
-            frame = np.frombuffer(data, dtype=np.int16).copy()
+            frame  = np.frombuffer(data, dtype=np.int16).copy()
+            voiced = _rms(frame) >= FRAME_SPEECH_RMS
+
+            # Chưa bắt đầu nói: chỉ giữ vài frame đệm, chưa gom vào câu
+            if not speech_started:
+                if not voiced:
+                    preroll.append(frame)
+                    continue
+                speech_started = True
+                frames.extend(preroll)
+                preroll.clear()
+                total_samples = sum(len(f) for f in frames)
+
             frames.append(frame)
             total_samples += len(frame)
+
+            # Đang nói: im lặng đủ lâu thì chốt câu ngay, không chờ client ngừng gửi
+            if voiced:
+                silence_samples = 0
+            else:
+                silence_samples += len(frame)
+                if silence_samples >= END_SILENCE_S * SAMPLE_RATE:
+                    flush()
+                    continue
+
             if total_samples >= max_samples:     # trần buffer
                 flush()
 
