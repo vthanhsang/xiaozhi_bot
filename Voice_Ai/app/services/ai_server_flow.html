@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Lưu đồ thuật toán Voice_Ai server</title>
+<style>
+:root{box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);
+--bg:#fff;--surface:#f5f4f0;--box:#fff;--text:#1c1c1a;--muted:#5f5e58;--border:#dedcd4;--bs:#8f8c82;--tb:#dff3ea;--td:#1d9e75;--db:#fbefd5;--dd:#c8861a;--arrow:#4a4944;color-scheme:light}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#17171a;--surface:#202024;--box:#26262b;--text:#ecebe6;--muted:#a3a29b;--border:#34343a;--bs:#6b6b73;--tb:#12372d;--td:#3ecb9a;--db:#3a2d12;--dd:#e0a53a;--arrow:#c9c8c0;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#17171a;--surface:#202024;--box:#26262b;--text:#ecebe6;--muted:#a3a29b;--border:#34343a;--bs:#6b6b73;--tb:#12372d;--td:#3ecb9a;--db:#3a2d12;--dd:#e0a53a;--arrow:#c9c8c0;color-scheme:dark}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+*,*::before,*::after{box-sizing:inherit}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif}
+body::before{content:"";position:fixed;inset:0 0 auto;height:env(safe-area-inset-top,0px);z-index:10;background:var(--bg)}
+main{max-width:860px;margin:0 auto;padding:24px 20px 56px}
+h1{margin:0 0 4px;font-size:26px;font-weight:600}
+.sub{color:var(--muted);margin:0 0 20px}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:18px 18px 12px;margin:0 0 18px}
+.card h3{margin:0 0 4px;font-size:18px;font-weight:600}
+.card p{margin:0 0 12px;color:var(--muted);font-size:14px}
+.card svg{display:block;width:100%;height:auto;max-width:680px;margin:0 auto}
+.scroll{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:14px;margin:4px 0 8px}
+th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--border);vertical-align:top}
+th{color:var(--muted);font-weight:500}
+code{font:13px ui-monospace,Menlo,Consolas,monospace;background:var(--box);border:1px solid var(--border);border-radius:5px;padding:1px 5px}
+svg .t{font:400 14px system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;fill:var(--text)}
+svg .s{font:400 12px system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;fill:var(--text)}
+svg .h{font:500 14px system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;fill:var(--text)}
+svg .shp{fill:var(--box);stroke:var(--bs);stroke-width:1}
+svg .term{fill:var(--tb);stroke:var(--td);stroke-width:1}
+svg .dec{fill:var(--db);stroke:var(--dd);stroke-width:1}
+svg .arr{fill:none;stroke:var(--arrow);stroke-width:1.5;stroke-linejoin:round}
+@media print{body::before{display:none}.card{break-inside:avoid}}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M2 1L8 5L2 9" fill="none" style="stroke:var(--arrow)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker></defs></svg>
+<main>
+<h1>Lưu đồ thuật toán Voice_Ai server</h1>
+<p class="sub">FastAPI + WebSocket <code>/ws/audio</code>. Qt IVI gửi PCM 16 kHz, server xử lý STT, lệnh điều khiển, LLM, TTS rồi stream PCM về. Hình thoi là điều kiện (nhánh phải ghi rõ Có/Không), hình chữ nhật có hai gạch bên là hàm con, hình bình hành là nhập/xuất.</p>
+
+<section class="card"><h3>Giao thức WebSocket</h3>
+<div class="scroll"><table>
+<tr><th>Hướng</th><th>Thông điệp</th></tr>
+<tr><td>Qt → server</td><td>binary PCM int16 (độ dài chẵn); <code>vehicle_state</code>, <code>vehicle_ack</code>, <code>door_state</code>, <code>door_ack</code>, <code>nav_report</code>; nhạc báo qua HTTP <code>POST /music/state</code></td></tr>
+<tr><td>Server → Qt</td><td><code>stt_text</code>, <code>tts_text</code>, <code>mode_change</code>, <code>nav_*</code>, <code>music_cmd</code>, <code>vehicle_cmd</code>, <code>door_cmd</code>; binary PCM của TTS; binary rỗng = hết lượt trả lời (end marker)</td></tr>
+</table></div>
+<p>Worker xử lý tuần tự từng job trong hàng đợi: job PCM chạy <code>_process_utterance_safe</code>, job ("speak", text) đọc báo cáo dẫn đường. Mỗi job luôn gửi đúng một end marker.</p></section>
+
+<section class="card"><h3>1. Vòng nhận của websocket_endpoint</h3><p>Chốt câu khi im lặng 0,8 s hoặc đủ 20 s; nhận text và audio trên cùng một vòng nên ack của đèn/cửa vẫn về được lúc worker đang chờ.</p><div id="c1"></div></section>
+<section class="card"><h3>2. on_client_json</h3><p>Phân luồng tin nhắn text từ Qt.</p><div id="c2"></div></section>
+<section class="card"><h3>3. _process_utterance</h3><p>Thứ tự ưu tiên: dẫn đường, cửa, đèn, đổi mode hội thoại, rồi mới tới LLM. Ba lệnh đầu chỉ chạy ở mode normal.</p><div id="c3"></div></section>
+<section class="card"><h3>4. Lệnh cửa / đèn có chờ ack</h3><p>Cùng một khuôn cho <code>DoorVoiceSession.handle</code> (chờ 3 s) và <code>VehicleVoiceSession.handle</code> (chờ 2 s). Chỉ khi Qt trả ack ok mới báo thành công.</p><div id="c4"></div></section>
+<section class="card"><h3>5. ask_llm</h3><p>Gemini thử lần lượt từng model, model lỗi bị khóa 60 s; hết model mới rơi sang Ollama.</p><div id="c5"></div></section>
+<section class="card"><h3>6. TTS stream</h3><p>Mỗi câu tổng hợp song song (tối đa 2), nhưng trả về theo đúng thứ tự.</p><div id="c6"></div></section>
+</main>
+<script>
+(function(){
+var E=function(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')};
+var X=function(x,y,t,c,a){var l=String(t).split('|'),o='';l.forEach(function(s,i){o+='<text class="'+c+'" x="'+x+'" y="'+(y+(i-(l.length-1)/2)*15)+'" text-anchor="'+(a||'middle')+'" dominant-baseline="central">'+E(s)+'</text>'});return o};
+var A=function(d){return '<path class="arr" d="'+d+'" marker-end="url(#ah)"/>'};
+function chart(id,items){
+ var cx=250,y=14,o=[],pe=null,pl=null;
+ items.forEach(function(it){
+  var k=it[0],t=it[1],two=t.indexOf('|')>0;
+  var h={term:28,proc:two?46:34,io:two?46:36,sub:34,dec:76}[k];
+  var w={term:240,proc:300,io:300,sub:300,dec:250}[k];
+  var l=cx-w/2,r=cx+w/2;
+  if(pe!==null){o.push(A('M'+cx+' '+pe+'L'+cx+' '+y));if(pl)o.push(X(cx+8,pe+13,pl,'s','start'))}
+  if(k==='term')o.push('<rect class="term" x="'+l+'" y="'+y+'" width="'+w+'" height="'+h+'" rx="14"/>'+X(cx,y+h/2,t,'h'));
+  else if(k==='dec')o.push('<polygon class="dec" points="'+cx+','+y+' '+r+','+(y+h/2)+' '+cx+','+(y+h)+' '+l+','+(y+h/2)+'"/>'+X(cx,y+h/2,t,'s'));
+  else if(k==='io')o.push('<polygon class="shp" points="'+(l+14)+','+y+' '+r+','+y+' '+(r-14)+','+(y+h)+' '+l+','+(y+h)+'"/>'+X(cx,y+h/2,t,'t'));
+  else{o.push('<rect class="shp" x="'+l+'" y="'+y+'" width="'+w+'" height="'+h+'" rx="4"/>');
+   if(k==='sub')o.push('<line class="arr" style="marker-end:none;stroke-width:1" x1="'+(l+10)+'" y1="'+y+'" x2="'+(l+10)+'" y2="'+(y+h)+'"/><line class="arr" style="marker-end:none;stroke-width:1" x1="'+(r-10)+'" y1="'+y+'" x2="'+(r-10)+'" y2="'+(y+h)+'"/>');
+   o.push(X(cx,y+h/2,t,'t'))}
+  pl=null;
+  if(k==='dec'&&it[2]){
+   var cy=y+h/2,bt=it[3],bh=bt.indexOf('|')>0?46:34,bl=r+34;
+   o.push(A('M'+r+' '+cy+'L'+bl+' '+cy));
+   o.push(X(r+4,cy-10,it[2],'s','start'));
+   o.push('<rect class="shp" x="'+bl+'" y="'+(cy-bh/2)+'" width="210" height="'+bh+'" rx="4"/>'+X(bl+105,cy,bt,'s'));
+   pl=it[2]==='Có'?'Không':'Có';
+  }
+  pe=y+h;y=pe+26;
+ });
+ document.getElementById(id).innerHTML='<svg viewBox="0 0 680 '+(y-10)+'" role="img" aria-label="Lưu đồ">'+o.join('')+'</svg>';
+}
+chart('c1',[
+ ['term','websocket_endpoint(ws)'],
+ ['proc','accept; tạo session|NavVoice, VehicleVoice, DoorVoice'],
+ ['proc','Chạy worker (hàng đợi jobs tối đa 4)'],
+ ['sub','asyncio.wait(ws.receive, timeout)'],
+ ['dec','Có frame đang chờ và|0,8 s không có gì mới?','Có','flush(): ghép PCM → jobs|rồi quay lại nhận'],
+ ['dec','Ngắt kết nối?','Có','Hủy worker, unbind nhạc|kết thúc session'],
+ ['dec','Là tin nhắn text?','Có','on_client_json()|rồi quay lại nhận'],
+ ['proc','Frame PCM → frames.append'],
+ ['dec','Đủ 20 s audio?','Có','flush() → jobs'],
+ ['term','Quay lại nhận frame tiếp']]);
+chart('c2',[
+ ['term','on_client_json(raw)'],
+ ['dec','JSON hợp lệ?','Không','Bỏ qua'],
+ ['dec','type = vehicle_state|hoặc vehicle_ack?','Có','vehicle.on_client_msg()'],
+ ['dec','type = door_state|hoặc door_ack?','Có','door.on_client_msg()'],
+ ['dec','type = nav_report và|mode = normal?','Có','jobs ← ("speak", câu báo)|đầy hàng đợi thì bỏ'],
+ ['term','Kết thúc']]);
+chart('c3',[
+ ['term','_process_utterance(pcm)'],
+ ['dec','Ngắn hơn 0,3 s hoặc|RMS < 0,002?','Có','Bỏ qua câu'],
+ ['sub','Whisper STT (thread, có khóa)'],
+ ['dec','Text rỗng?','Có','Bỏ qua câu'],
+ ['io','Gửi stt_text cho UI'],
+ ['dec','Lệnh dẫn đường?|(regex, rồi LLM gate)','Có','Gửi nav_*, TTS "Để mình tìm"|rồi kết thúc'],
+ ['dec','Lệnh cửa? (door.handle)','Có','door_cmd, chờ ack, TTS|rồi kết thúc'],
+ ['dec','Lệnh đèn? (vehicle.handle)','Có','vehicle_cmd, chờ ack, TTS|rồi kết thúc'],
+ ['dec','Intent: bắt đầu hội thoại|tiếng Anh?','Có','mode = conversation_en|TTS xác nhận, kết thúc'],
+ ['dec','Intent: stop?|(chỉ khi đang hội thoại)','Có','mode = normal, xóa history|TTS "đã dừng", kết thúc'],
+ ['sub','ask_llm(text, lang, history)'],
+ ['dec','Reply rỗng?','Có','Không đọc gì'],
+ ['io','_speak: tts_text + stream PCM'],
+ ['term','Kết thúc, gửi 1 end marker']]);
+chart('c4',[
+ ['term','handle(text, lang, send)'],
+ ['dec','Khớp mẫu lệnh?|(đã bỏ dấu)','Không','Trả None|nhường bước kế tiếp'],
+ ['dec','Là câu hỏi trạng thái?','Có','Trả lời theo state Qt báo|(chưa biết / mất kết nối)'],
+ ['proc','Tạo id và future chờ ack'],
+ ['io','Gửi door_cmd / vehicle_cmd xuống Qt'],
+ ['sub','wait_for(ack, 3 s / 2 s)'],
+ ['dec','Hết giờ hoặc socket lỗi?','Có','Báo không có phản hồi'],
+ ['dec','ack.ok = true?','Không','Báo lỗi theo reason:|offline, moving, failed'],
+ ['proc','Cập nhật state trong session'],
+ ['term','Trả câu "Đang mở/đóng cửa", "Đã bật đèn"']]);
+chart('c5',[
+ ['term','ask_llm(text, lang, history, topic)'],
+ ['dec','Từ khóa đèn?|(nhánh cũ, Firebase)','Có','light_service bật/tắt/trạng thái'],
+ ['dec','lang = en và có history?','Có','Conversation EN:|Gemini → Ollama'],
+ ['dec','Là lệnh nhạc?|(music_service.try_handle)','Có','Gửi music_cmd, trả câu đọc|("" nếu đang phát nhạc)'],
+ ['dec','Đang phát nhạc?|(lời bài hát lọt mic)','Có','Bỏ qua, trả ""'],
+ ['dec','Gemini trả lời được?|(thử từng model còn hoạt động)','Có','Trả kết quả Gemini|model lỗi bị khóa 60 s'],
+ ['dec','Cần tra cứu internet|mà đang offline?','Có','Báo "đang offline"'],
+ ['proc','Ollama qwen2.5:1.5b (offline)'],
+ ['term','Trả kết quả']]);
+chart('c6',[
+ ['term','text_to_speech_stream(text, lang)'],
+ ['proc','clean_for_tts, split_sentences'],
+ ['proc','Tạo task _synth cho từng câu|(semaphore 2 luồng song song)'],
+ ['dec','Edge đang bị khóa?|(cooldown 60 s)','Có','gTTS (dự phòng)|rồi sang ffmpeg'],
+ ['sub','Edge TTS, tối đa 3 lần, 10 s mỗi lần'],
+ ['dec','Edge thành công?','Không','Khóa Edge 60 s, dùng gTTS'],
+ ['sub','ffmpeg: mp3 → PCM 16 kHz mono'],
+ ['io','yield PCM từng câu, đúng thứ tự'],
+ ['proc','_stream_pcm: cắt chunk 4096 byte,|gửi binary, nghỉ 0,8 × thời lượng'],
+ ['term','Kết thúc (end marker do worker gửi)']]);
+})();
+</script>
+</body>
+</html>

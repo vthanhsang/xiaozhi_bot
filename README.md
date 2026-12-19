@@ -315,3 +315,18 @@ Manages device state in Firebase Realtime Database.
 | Firebase init error | Missing or invalid service account | Check `serviceAccountKey.json` path |
 | ffmpeg not found | ffmpeg not installed | `sudo apt install ffmpeg` |
 | WebSocket disconnect | ESP32 reconnecting | Normal behavior — server handles reconnect |
+
+
+
+
+
+## Use Cuda NVIDIA
+library: python -m pip install nvidia-cublas-cu12 "nvidia-cudnn-cu12==9.*"
+
+run: export LD_LIBRARY_PATH="$(python3 -c 'import os, nvidia.cublas, nvidia.cudnn; print(os.path.dirname(nvidia.cublas.__path__[0]) + "/cublas/lib:" + os.path.dirname(nvidia.cudnn.__path__[0]) + "/cudnn/lib")'):${LD_LIBRARY_PATH}"
+
+
+sudo modprobe -r nvidia_uvm && sudo modprobe nvidia_uvm
+
+
+pip install -U edge-tts

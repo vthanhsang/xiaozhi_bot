@@ -14,7 +14,7 @@ from app.services.whisper_service import transcribe
 from app.services.llm_service import ask_llm, classify_intent
 from app.services.intent_router import looks_like_command, to_command_text
 from app.services.tts_service import text_to_speech_stream
-
+from app.services.alert_text import alert_text
 router = APIRouter()
 
 SAMPLE_RATE       = 16000
@@ -319,6 +319,15 @@ async def websocket_endpoint(ws: WebSocket):
             door.on_client_msg(obj)
             return
 
+        if t == "vehicle_alert":
+            lang = "en" if str(obj.get("lang", "")).lower().startswith("en") else "vi"
+            text = alert_text(obj, lang)
+            if text:
+                try:
+                    jobs.put_nowait(("speak", text, lang))
+                except asyncio.QueueFull:
+                    print("[WS] Busy, drop vehicle alert")
+            return
         if t == "nav_report":
             text = nav.report_text(obj)
             if text:
